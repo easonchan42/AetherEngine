@@ -420,27 +420,39 @@ struct QuarkHardeningTests {
         reader.playIntentProvider = { true }
         try reader.open()
 
-        // Read 128 KiB at byte 0 (populates store[0..<128 KiB]), then seek far forward to 32 MiB
-        // (shifts window to 32 MiB), then seek back to byte 0: MUST hit resident store with 0 new GETs.
+        // Read 9 MiB (> 8 MiB detourReanchorBytes) at byte 0 to populate store[0..<9 MiB),
+        // then seek far forward to 32 MiB (shifts window to 32 MiB), then seek back to byte 0
+        // and read the entire 9 MiB sequentially: MUST hit resident store with 0 new GETs and
+        // MUST NOT prematurely tear down the held connection at the 8 MiB detour threshold.
+        let residentBytes = 9 * 1024 * 1024
         let (reqCountBeforeBackSeek, reqCountAfterBackSeek, backRead) = await withCheckedContinuation {
             (continuation: CheckedContinuation<(Int, Int, Int), Never>) in
             Thread.detachNewThread {
-                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 256 * 1024)
                 defer { buf.deallocate() }
-                _ = reader.read(into: buf, size: 64 * 1024)
-                _ = reader.read(into: buf, size: 64 * 1024)
+                var primed = 0
+                while primed < residentBytes {
+                    let n = reader.read(into: buf, size: Int32(min(256 * 1024, residentBytes - primed)))
+                    if n <= 0 { break }
+                    primed += Int(n)
+                }
                 reader.markOpenPhaseFinished()
                 _ = reader.seek(offset: 32 * 1024 * 1024, whence: SEEK_SET)
                 _ = reader.read(into: buf, size: 64 * 1024)
                 let before = origin.requests.count
                 _ = reader.seek(offset: 0, whence: SEEK_SET)
-                let n = reader.read(into: buf, size: 64 * 1024)
+                var got = 0
+                while got < residentBytes {
+                    let n = reader.read(into: buf, size: Int32(min(256 * 1024, residentBytes - got)))
+                    if n <= 0 { break }
+                    got += Int(n)
+                }
                 let after = origin.requests.count
-                continuation.resume(returning: (before, after, Int(max(0, n))))
+                continuation.resume(returning: (before, after, got))
             }
         }
-        #expect(backRead == 64 * 1024)
+        #expect(backRead == residentBytes)
         #expect(reqCountAfterBackSeek == reqCountBeforeBackSeek,
-                "Resident SourceByteStore hit on held serial origin must not open a new Range request")
+                "Resident >8 MiB SourceByteStore hit on held serial origin must not tear down held connection or open a new Range request")
     }
 }

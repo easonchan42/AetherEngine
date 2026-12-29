@@ -3386,7 +3386,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // Re-anchor the streaming connection once detour reads have turned sequential
                     // past the threshold (playback resumed here), so steady playback returns to
                     // the cheap window path instead of fetching 4 MB blocks forever.
-                    if curPosition == detourRunNextExpected && detourRunBytes >= Self.detourReanchorBytes {
+                    // Only re-anchor proactively when detour reads actually issue network fetches
+                    // (`detourFetchEligible`); on held serial origins, keep draining zero-network
+                    // resident `SourceByteStore` hits until an actual cache miss.
+                    if detourFetchEligible,
+                       curPosition == detourRunNextExpected && detourRunBytes >= Self.detourReanchorBytes {
                         detourResetRun()
                         sweepIdleDetourBlocks(force: true)
                         timedReconnect(seek: true, at: curPosition)
