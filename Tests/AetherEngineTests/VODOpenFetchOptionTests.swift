@@ -86,7 +86,8 @@ struct VODOpenFetchOptionTests {
         #expect(engine.playbackOpenProfile(options: live, resumingAt: 600).boundedInitialFetch == nil)
         var held = asked
         held.heldSourceConnection = true
-        #expect(engine.playbackOpenProfile(options: held, resumingAt: 600).boundedInitialFetch == nil)
+        #expect(engine.playbackOpenProfile(options: held, resumingAt: 600).boundedInitialFetch
+                == DemuxerOpenProfile.resumedHeadFetchBytes)
     }
 
     @Test("a bound the profile already carries stays")

@@ -757,6 +757,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     // Forward seeks within this distance keep the live connection; beyond it, reconnect.
     private static let seekKeepForwardLimit = 8 * 1024 * 1024
+    // On fast held serial origins (>= 64 Mbps), draining up to 12 MiB (< 1.5s) avoids tearing
+    // down and reopening a fresh upstream Range GET for small forward skips without risking
+    // multi-second stalls at slower speeds.
+    private static let heldSerialSeekKeepForwardLimit: Int64 = 12 * 1024 * 1024
+    private static let heldSerialFastRateFloorBytesPerSecond: Double = 8_000_000
     private static let adaptiveForwardLimitFloor: Int64 = 256 * 1024
 
     /// Adaptive forward-skip limit based on measured connection throughput and connect TTFB.
@@ -770,6 +775,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         paced: Bool = false
     ) -> Int64 {
         let ceiling = Int64(seekKeepForwardLimit)
+        if heldConnection, requiresSerialRequests, !paced,
+           bytesPerSecond.isFinite, bytesPerSecond >= heldSerialFastRateFloorBytesPerSecond {
+            return heldSerialSeekKeepForwardLimit
+        }
         // A paced origin already answered 429 or 503: every extra reconnect there buys more of them.
         guard bytesPerSecond > 0, bytesPerSecond.isFinite,
               !heldConnection, !requiresSerialRequests, !paced else {
@@ -1110,6 +1119,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// `recordReconnectAndShouldGiveUp` would kill the reader on a perfectly healthy link.
     /// winCond-guarded, cleared by `startPersistentConnection`.
     private var connEndedByBackpressure = false
+    /// True when the current generation was ended by the trickle watchdog (`endTrickleLocked`),
+    /// so `readPersistent` routes it through exponential backoff + bounded give-up instead of
+    /// a 0ms-backoff infinite `seekReconnect` loop. winCond-guarded, cleared by `startPersistentConnection`.
+    private var connEndedByTrickle = false
 
     /// #310: bytes that arrived after `connEndedByBackpressure` was set, i.e. after our own
     /// cancel, and whether the one-shot "the cancel did not take" line has been emitted for
@@ -1257,6 +1270,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var bytesAtLastReconnect: Int64 = 0
     // Consecutive rate-limited attempts; survives seekReconnect, resets on real read progress (#71).
     private var rateLimitStreak = 0
+    // Consecutive trickle-watchdog terminations; only cleared once a generation delivers at least
+    // `trickleFloorBytes` (or completes a planned range/backpressure end) so origins delivering
+    // `[minReconnectProgress, trickleFloorBytes)` cannot oscillate at streak 0..1 forever.
+    private var trickleStreak = 0
     // AE#792: consecutive 401/403 ends on one credential. Survives seekReconnect like the rate-limit
     // streak, resets on real read progress and whenever the header store's revision moves.
     private var credentialRefusalStreak = 0
@@ -3311,7 +3328,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // still reconnects here, unpaced and off the books.
             let endedUnplanned = connEnded && !connEndedAtRangeEnd && !connEndedByBackpressure
             let endedInError = endedUnplanned
-                && (!connFirstDataSeen || (isLive && genDeliveredBytes <= Self.liveTextNoticeMaxBytes))
+                && (!connFirstDataSeen || connEndedByTrickle || (isLive && genDeliveredBytes <= Self.liveTextNoticeMaxBytes))
             if activeTransfer == nil, !connEndedByBackpressure, !windowCanServe, !endedInError {
                 let target = position
                 // Free, but not always planned: a live connection that broke (transport error,
@@ -3459,6 +3476,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     if !isLive || genDeliveredBytes > Self.liveTextNoticeMaxBytes {
                         unproductiveReconnects = 0  // real progress
                     }
+                    if genDeliveredBytes >= trickleFloorBytes || connEndedAtRangeEnd || connEndedByBackpressure {
+                        trickleStreak = 0
+                    }
                     rateLimitStreak = 0             // real progress clears the 429 give-up streak (#71)
                     credentialRefusalStreak = 0     // and the credential one (#792)
                     rateLimitStreakStartedAt = nil
@@ -3483,6 +3503,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // not authoritative and its end moves.
                 var refillFrom: Int64? = nil
                 var refillFaulted = false
+                var refillTrickleEnded = false
                 var refillStatus = 0
                 var refillRetryAfter: TimeInterval = 0
                 let undrained = window.count - max(0, Int(position - winStart))
@@ -3502,6 +3523,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     } else if connEnded, Date() >= nextFaultedRefillAt {
                         refillFrom = frontier
                         refillFaulted = true
+                        refillTrickleEnded = connEndedByTrickle
                         refillStatus = connStatus
                         refillRetryAfter = connRetryAfter
                     }
@@ -3511,7 +3533,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 if let refillFrom {
                     if !refillFaulted || chargeFaultedRunwayRefill(at: refillFrom, ahead: undrained,
                                                                    status: refillStatus,
-                                                                   retryAfter: refillRetryAfter) {
+                                                                   retryAfter: refillRetryAfter,
+                                                                   trickleEnded: refillTrickleEnded) {
                         timedReconnect(seek: false, at: refillFrom)
                     }
                 }
@@ -3525,6 +3548,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let frontier = winStart + Int64(window.count)
             let ended = connEnded
             let endedByBackpressure = connEndedByBackpressure
+            let endedByTrickle = connEndedByTrickle
             let endedByRangeEnd = connEndedAtRangeEnd
             let gaveUpStoreOnly = storeOnlyGaveUp
             let gaveUpWhileOpening = storeOnlyGaveUpWhileOpening
@@ -3686,7 +3710,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // A 429/503/509 is rate limiting, not a dead source: drive give-up + backoff off the
             // rate-limit streak, which (unlike unproductiveReconnects) survives the seekReconnect
             // that parse seeks fire, so a throttled origin fails cleanly instead of looping (#71).
-            let refusal = chargeRefusal(status: status)
+            let refusal = chargeRefusal(status: status, trickleEnded: endedByTrickle)
             let isRateLimited = refusal.isRateLimited
             let isCredentialRefusal = refusal.isCredentialRefusal
             if refusal.giveUp {
@@ -3737,6 +3761,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// Intentional reconnect for a seek; clears the unproductive streak.
     private func seekReconnect(at offset: Int64) {
         unproductiveReconnects = 0
+        trickleStreak = 0
         bytesAtLastReconnect = cumulativeBytesFetched
         // A reposition starts a new lineage: the faulted-refill pacing belongs to the frontier
         // it was charged at, and holding a seek's refill to it would pace a healthy target.
@@ -3865,9 +3890,19 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// Classifies the status, charges the matching streak and says whether the ladder is spent.
     /// Demux-thread-only, like the recorders it calls.
-    private func chargeRefusal(status: Int) -> RefusalCharge {
+    private func chargeRefusal(status: Int, trickleEnded: Bool = false) -> RefusalCharge {
         let isRateLimited = Self.isRateLimitStatus(status)
         let isCredentialRefusal = Self.isCredentialRefusalStatus(status)
+        if trickleEnded && !isRateLimited && !isCredentialRefusal {
+            trickleStreak += 1
+            let giveUp = trickleStreak > Self.reconnectMaxUnproductive
+            return RefusalCharge(
+                isRateLimited: false,
+                isCredentialRefusal: false,
+                giveUp: giveUp,
+                streak: trickleStreak,
+                streakDescription: "\(trickleStreak) consecutive trickle ends")
+        }
         let giveUp = isRateLimited ? recordRateLimitAndShouldGiveUp()
             : isCredentialRefusal ? recordCredentialRefusalAndShouldGiveUp()
             : recordReconnectAndShouldGiveUp(status: status)
@@ -3901,8 +3936,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// bookkeeping rather than what the viewer sees. The empty-window path still emits it, which is
     /// when playback genuinely starves. Demux-thread-only.
     private func chargeFaultedRunwayRefill(at frontier: Int64, ahead: Int,
-                                           status: Int, retryAfter: TimeInterval) -> Bool {
-        let refusal = chargeRefusal(status: status)
+                                           status: Int, retryAfter: TimeInterval,
+                                           trickleEnded: Bool = false) -> Bool {
+        let refusal = chargeRefusal(status: status, trickleEnded: trickleEnded)
         let isRateLimited = refusal.isRateLimited
         let isCredentialRefusal = refusal.isCredentialRefusal
         if refusal.giveUp {
@@ -4012,7 +4048,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // the existing streaming reconnect gets a chance to deliver the requested bytes.
         // Keep resident hits above, but let a bounded miss re-anchor immediately. Ordinary
         // parse-time ping-pong still fills the detour cache and preserves its connection.
-        guard allowFetch, !readsStoreOnly, readDeadline == .distantFuture else { return .miss }
+        // Under a held serial origin (e.g. Quark via AList with `maxConcurrentSourceRequests == 1`),
+        // never issue closed 4 MiB detour Range fetches on backward scrubs: serve resident hits
+        // above and let misses re-anchor cleanly on a single open-ended seekReconnect.
+        guard allowFetch, !readsStoreOnly, !(heldConnectionEnabled && originRequiresSerialRequests),
+              readDeadline == .distantFuture else { return .miss }
 
         let blockStart = (offset / Int64(Self.detourBlockSize)) * Int64(Self.detourBlockSize)
         let blockLen = Int(min(Int64(Self.detourBlockSize), fileSize - blockStart))
@@ -5154,6 +5194,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let askAsJoin = isLive && liveOffsetsUnsatisfiable
         connEnded = false
         connEndedByBackpressure = false
+        connEndedByTrickle = false
         connEndedAtRangeEnd = false
         postEndDeliveryBytes = 0
         postEndOvershootLogged = false
@@ -5293,6 +5334,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             transfer = HeldSourceConnection(
                 url: request.url ?? requestURLForBudget,
                 offset: offset,
+                rangeEnd: resolvedBound.map { offset + $0 - 1 },
                 extraHeaders: headers(for: request.url ?? requestURLForBudget),
                 userAgent: nil,
                 label: label,
@@ -5426,6 +5468,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// the read loop: at low water while read-ahead remains, immediately once the window is empty.
     private func checkDeliveryGap(generation: Int) {
         if isClosed { return }
+        // Sampled outside `winCond`, since `OriginRequestBudget` takes a lock of its own.
+        let serialOrigin = originRequiresSerialRequests
         winCond.lock()
         // Nothing to watch: a newer generation owns the link, the connection already ended
         // (delivered range, high-water end, transport error), or no transfer is installed.
@@ -5468,7 +5512,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if gap < connStallTimeout {
             // Live is never judged: a raw live source arrives at its own bitrate, so the read waits
             // on forward data by design, and a radio or SD channel sits below the floor for good.
-            if !isLive, let trickle = trickleVerdictLocked() {
+            // Held serial origins (e.g. cloud drives via AList with `maxConcurrentSourceRequests == 1`)
+            // also skip trickle-killing steadily arriving data: killing a throttled ~50-180 KB/s stream
+            // every 20s only hammers upstream reconnect limits. Truly frozen sockets still trip the
+            // zero-delivery `gap >= connStallTimeout` path below.
+            if !isLive, !(heldConnectionEnabled && serialOrigin), let trickle = trickleVerdictLocked() {
                 endTrickleLocked(generation: generation, transfer: transfer, verdict: trickle)
                 return
             }
@@ -5546,6 +5594,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// returns with it released.
     private func endTrickleLocked(generation: Int, transfer: any PersistentTransfer, verdict: TrickleVerdict) {
         connEnded = true
+        connEndedByTrickle = true
         activeTransfer = nil
         let trickledClaim = connClaim
         connClaim = nil

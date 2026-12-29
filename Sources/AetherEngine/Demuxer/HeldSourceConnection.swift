@@ -87,6 +87,7 @@ final class HeldSourceConnection: @unchecked Sendable {
     private weak var delegate: HeldSourceConnectionDelegate?
     private let extraHeaders: [String: String]
     private let offset: Int64
+    private let rangeEnd: Int64?
     private let userAgent: String?
     private let queue: DispatchQueue
     /// The reader's connection generation this transfer belongs to. Carried here because the
@@ -108,6 +109,7 @@ final class HeldSourceConnection: @unchecked Sendable {
 
     init(url: URL,
          offset: Int64,
+         rangeEnd: Int64? = nil,
          extraHeaders: [String: String],
          userAgent: String?,
          label: String,
@@ -116,6 +118,7 @@ final class HeldSourceConnection: @unchecked Sendable {
          delegate: HeldSourceConnectionDelegate) {
         self.respondedBy = url
         self.offset = offset
+        self.rangeEnd = rangeEnd
         self.extraHeaders = extraHeaders
         self.userAgent = userAgent
         self.generation = generation
@@ -248,7 +251,7 @@ final class HeldSourceConnection: @unchecked Sendable {
         if secure { task.startSecureConnection() }
 
         try write(Self.requestBytes(target: target, host: host, port: port, secure: secure,
-                                    offset: offset, extraHeaders: headers,
+                                    offset: offset, rangeEnd: rangeEnd, extraHeaders: headers,
                                     userAgent: userAgent))
         return try readHead()
     }
@@ -484,6 +487,7 @@ extension HeldSourceConnection {
                              port: Int,
                              secure: Bool,
                              offset: Int64?,
+                             rangeEnd: Int64? = nil,
                              extraHeaders: [String: String],
                              userAgent: String?) throws -> Data {
         // Audit DMX-4: the path goes on the wire as the URL spells it. `URL.path` is decoded, so
@@ -502,7 +506,13 @@ extension HeldSourceConnection {
         // its own; the caller's applies, which is how an EXT-X-BYTERANGE segment names its sub-range.
         var lines = ["GET \(path) HTTP/1.1",
                      "Host: \(hostHeader)"]
-        if let offset { lines.append("Range: bytes=\(offset)-") }
+        if let offset {
+            if let rangeEnd, rangeEnd >= offset {
+                lines.append("Range: bytes=\(offset)-\(rangeEnd)")
+            } else {
+                lines.append("Range: bytes=\(offset)-")
+            }
+        }
         lines += ["Accept: */*",
                   "Accept-Encoding: identity",
                   "Connection: keep-alive"]

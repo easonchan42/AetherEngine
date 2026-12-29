@@ -182,10 +182,11 @@ struct DemuxerOpenProfile: Sendable {
     static let resumedHeadFetchBytes: Int64 = 4 * 1024 * 1024
 
     /// Bounds the open's first request when playback begins somewhere else. Not for a start from zero
-    /// (the bytes behind the head are the ones wanted next), not for live, and not for a held connection,
-    /// which is one open-ended request by definition. A bound the profile already carries stays.
+    /// (the bytes behind the head are the ones wanted next) and not for live. Allowed on held
+    /// connections too so resuming a remote title parses headers in one bounded 4 MiB Range instead
+    /// of triggering an open-ended byte-0 prefetch before seeking to `startPosition`.
     func withResumedHeadBound(_ enabled: Bool, resumingAt startPosition: Double?, isLive: Bool) -> DemuxerOpenProfile {
-        guard enabled, let startPosition, startPosition > 0, !isLive, !avioHeldConnection,
+        guard enabled, let startPosition, startPosition > 0, !isLive,
               boundedInitialFetch == nil else { return self }
         var copy = self
         copy.boundedInitialFetch = Self.resumedHeadFetchBytes
