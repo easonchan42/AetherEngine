@@ -1567,12 +1567,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
     /// Detour cache is VOD-only: live feeds have no meaningful random access and a
     /// non-authoritative size, so they stay on the unchanged reconnect path.
-    /// #377: a detour block is a SECOND request opened while the pump's is still on the link, which
-    /// is exactly what a single-slot origin refuses. Falling back to repositioning the persistent
-    /// connection (the path taken when the detour is ineligible anyway) costs the re-anchor and
-    /// keeps the reader to one request, where queueing the detour behind a slot the pump holds
-    /// would just spend its whole budget waiting.
-    private var detourEligible: Bool { !isLive && fileSize > 0 && !originRequiresSerialRequests }
+    /// Resident detour/store lookup is pure memory (zero network), so it is valid even on a
+    /// single-slot serial origin (`sharesSourceBytes = true` or spilled window blocks).
+    private var detourResidentEligible: Bool { !isLive && fileSize > 0 }
+
+    /// #377: a detour block FETCH is a SECOND request opened while the pump's is still on the link,
+    /// which is exactly what a single-slot origin refuses. Falling back to repositioning the
+    /// persistent connection costs the re-anchor and keeps the reader to one request, where queueing
+    /// the detour behind a slot the pump holds would just spend its whole budget waiting.
+    private var detourFetchEligible: Bool { !isLive && fileSize > 0 && !originRequiresSerialRequests }
 
     /// Timestamp of the last unplanned reconnect (drop/stall, not a seek).
     /// Producer correlates with a backward source-PTS reset to detect Jellyfin
@@ -3361,7 +3364,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // anchors the connection here. Detouring cost a jump back three serial 4 MB fetches
                 // (~2 s each against a 400 ms origin) before the 8 MB re-anchor below, while the old
                 // connection kept streaming ahead of a position nobody would read.
-                if repositionedForPlayback, detourEligible {
+                if repositionedForPlayback, detourResidentEligible {
                     if case .served(let n, _) = serveFromDetour(into: buf.advanced(by: totalRead),
                                                                maxLen: requestSize - totalRead,
                                                                at: curPosition, allowFetch: false) {
@@ -3377,9 +3380,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     continue
                 }
                 // Backward random-access read (MP4 parse ping-pong, or a large backward scrub).
-                // Serve via the pooled detour cache so the anchored streaming connection is NOT
-                // torn down (the reconnect storm + origin 429, AetherEngine#69).
-                if detourEligible {
+                // Serve resident hits from detourCache / SourceByteStore with zero reconnects even
+                // on serial origins; only issue network 4 MiB detour fetches when `detourFetchEligible`.
+                if detourResidentEligible {
                     // Re-anchor the streaming connection once detour reads have turned sequential
                     // past the threshold (playback resumed here), so steady playback returns to
                     // the cheap window path instead of fetching 4 MB blocks forever.
@@ -3392,7 +3395,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     let detourStart = DispatchTime.now()
                     switch serveFromDetour(into: buf.advanced(by: totalRead),
                                            maxLen: requestSize - totalRead,
-                                           at: curPosition, allowFetch: true) {
+                                           at: curPosition, allowFetch: detourFetchEligible) {
                     case .served(let n, let fetched):
                         diag.recordDetourServe(ms: msSince(detourStart), fetched: fetched)
                         winCond.lock(); position = curPosition + Int64(n); winCond.broadcast(); winCond.unlock()
@@ -3476,7 +3479,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     if !isLive || genDeliveredBytes > Self.liveTextNoticeMaxBytes {
                         unproductiveReconnects = 0  // real progress
                     }
-                    if genDeliveredBytes >= trickleFloorBytes || connEndedAtRangeEnd || connEndedByBackpressure {
+                    if !connEndedByTrickle,
+                       (connEndedAtRangeEnd || connEndedByBackpressure || genDeliveredBytes >= Int64(winHighWater)) {
                         trickleStreak = 0
                     }
                     rateLimitStreak = 0             // real progress clears the 429 give-up streak (#71)
@@ -3509,8 +3513,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 let undrained = window.count - max(0, Int(position - winStart))
                 let frontier = winStart + Int64(window.count)
                 // A side reader that gave up on a one-request origin has nothing to refill
-                // from; a seek plans again.
+                // from; a seek plans again. Also suppress proactive low-water refill after a
+                // bounded open head fetch completes during `openPhaseActive` (e.g., 4 MiB resumed
+                // head on a >4 MiB file): the caller is about to seek to Cues / `startPosition`,
+                // so proactively opening an unbounded `bytes=4MiB-` continuation stream would waste
+                // an upstream download right before tearing it down. If open genuinely reads past
+                // the bounded head, the empty-window `endedByRangeEnd` arm refills on demand.
+                let suppressBoundedOpenRefill = heldConnectionEnabled && openPhaseActive && boundedInitialFetch != nil && connEndedAtRangeEnd
                 if activeTransfer == nil, undrained <= Self.winLowWater, !storeOnlyGaveUp,
+                   !suppressBoundedOpenRefill,
                    isLive || fileSize <= 0 || frontier < fileSize {
                     // A live source that closed a connection itself after real data ended it on
                     // plan. Charged here, a reader that lagged its source logged every such end as a
@@ -3574,7 +3585,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // Far-forward seek. Serve from the detour cache ONLY if the block is already
                 // resident (e.g. the moov region the parser revisits); a genuine forward scrub
                 // misses and re-anchors the streaming window there, never chunk-serving forever.
-                if detourEligible {
+                if detourResidentEligible {
                     switch serveFromDetour(into: buf.advanced(by: totalRead),
                                            maxLen: requestSize - totalRead,
                                            at: curPosition, allowFetch: false) {
@@ -3837,8 +3848,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     @discardableResult
     private func dropPinIfTheRefusalCallsForIt(isRateLimited: Bool) -> Bool {
         guard isRateLimited else {
-            if unproductiveReconnects >= 2 {
-                invalidateResolvedURL(reason: "unproductive reconnect streak")
+            if unproductiveReconnects >= 2 || trickleStreak >= 2 {
+                invalidateResolvedURL(reason: trickleStreak >= 2 ? "trickle reconnect streak" : "unproductive reconnect streak")
             }
             return false
         }
@@ -4048,10 +4059,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // the existing streaming reconnect gets a chance to deliver the requested bytes.
         // Keep resident hits above, but let a bounded miss re-anchor immediately. Ordinary
         // parse-time ping-pong still fills the detour cache and preserves its connection.
-        // Under a held serial origin (e.g. Quark via AList with `maxConcurrentSourceRequests == 1`),
-        // never issue closed 4 MiB detour Range fetches on backward scrubs: serve resident hits
-        // above and let misses re-anchor cleanly on a single open-ended seekReconnect.
-        guard allowFetch, !readsStoreOnly, !(heldConnectionEnabled && originRequiresSerialRequests),
+        // Under a serial origin (`maxConcurrentSourceRequests == 1`), never issue closed 4 MiB
+        // detour Range fetches: resident hits are served above, and misses re-anchor cleanly on
+        // a single open-ended seekReconnect.
+        guard allowFetch, !readsStoreOnly, !originRequiresSerialRequests,
               readDeadline == .distantFuture else { return .miss }
 
         let blockStart = (offset / Int64(Self.detourBlockSize)) * Int64(Self.detourBlockSize)
@@ -4546,7 +4557,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if fragmentHeaders == nil, !fragmentHeadersPlanned {
             // Only a parse that jumps forward out of a fragmented MP4's head is this path's
             // business; everything else must not wait or look here.
-            guard !Self.fragmentHeadersDisabled, openPhaseActive, detourEligible, maxLen > 0,
+            guard !Self.fragmentHeadersDisabled, openPhaseActive, detourFetchEligible, maxLen > 0,
                   offset > winStart + Int64(window.count),
                   Self.headIsFragmentedMP4(headSpan) else { return .none }
             if let missing = fragmentHeadersMissingIndex { return .needsIndex(missing) }

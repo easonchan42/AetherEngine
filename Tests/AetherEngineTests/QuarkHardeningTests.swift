@@ -219,12 +219,12 @@ struct QuarkHardeningTests {
           .timeLimit(.minutes(2)))
     func nonSerialTrickleDeathZoneGivesUpInsteadOfLooping() async throws {
         let firstRange: Int64 = 1024 * 1024
-        // Every refill after the initial 1 MiB delivers 600 KiB (>= 512 KiB minReconnectProgress)
-        // and then drips 2 KB / 50 ms (~40 KB/s, far below the 2 MiB / 0.4s trickle floor).
-        // Without `connEndedByTrickle` + `forceUnproductive: true`, the 600 KiB burst reset
-        // `unproductiveReconnects = 0` on every cycle and looped forever.
+        // Every refill after the initial 1 MiB delivers 2.5 MiB (>= 512 KiB minReconnectProgress
+        // AND >= 2 MiB trickleFloorBytes) and then drips 2 KB / 50 ms (~40 KB/s).
+        // `connEndedByTrickle` + `trickleStreak` must NOT reset on either the 600 KiB or 2.5 MiB
+        // initial burst and must advance backoff to give up cleanly instead of looping forever.
         let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize) { start, _ in
-            start == 0 ? .fast : .burstThenDrip(burstBytes: 600 * 1024, dripBytes: 2 * 1024, everyUs: 50_000)
+            start == 0 ? .fast : .burstThenDrip(burstBytes: 2560 * 1024, dripBytes: 2 * 1024, everyUs: 50_000)
         }
         let origin = try #require(originMaybe)
         defer { origin.stop() }
@@ -249,7 +249,7 @@ struct QuarkHardeningTests {
                 defer { buf.deallocate() }
                 var total = 0
                 var last: Int32 = 0
-                let target = 32 * 1024 * 1024
+                let target = 48 * 1024 * 1024
                 while total < target {
                     last = reader.read(into: buf, size: 256 * 1024)
                     if last <= 0 { break }
@@ -313,12 +313,15 @@ struct QuarkHardeningTests {
         #expect(origin.requests.count == 1,
                 "Expected single open-ended request during throttled read, got \(origin.requests.map { $0.rawHeader ?? "nil" })")
 
-        // 2. Seek far forward (40 MiB) then backward outside window (20 MiB):
-        // backward scrub must re-anchor via ONE open-ended Range (`bytes=20971520-`), NOT closed 4 MiB detour chunks.
+        // 2. Seek far forward (40 MiB) — spills resident head to detourCache when store is nil —
+        // then seek backward into resident byte 0 (0 new requests!) and into non-resident 20 MiB
+        // (1 open-ended Range `bytes=20971520-`, 0 closed 4 MiB detour chunks).
         let scrubGot: Int = await withCheckedContinuation { continuation in
             Thread.detachNewThread {
                 let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
                 defer { buf.deallocate() }
+                // Finish open phase so spilled blocks populate detourCache on reposition.
+                reader.markOpenPhaseFinished()
                 _ = reader.seek(offset: 40 * 1024 * 1024, whence: SEEK_SET)
                 let a = reader.read(into: buf, size: 64 * 1024)
                 _ = reader.seek(offset: 20 * 1024 * 1024, whence: SEEK_SET)
@@ -330,5 +333,114 @@ struct QuarkHardeningTests {
         let closedRequests = origin.requests.filter { $0.end != nil }
         #expect(closedRequests.isEmpty,
                 "Held serial origin must never issue closed 4 MiB detour fetches; saw \(origin.requests.map { $0.rawHeader ?? "nil" })")
+    }
+
+    @Test("bounded 4 MiB resumed head on >4 MiB file does not trigger proactive continuation GET during open",
+          .timeLimit(.minutes(2)))
+    func boundedResumedHeadSuppressesProactiveOpenRefill() async throws {
+        let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize) { _, _ in .fast }
+        let origin = try #require(originMaybe)
+        defer { origin.stop() }
+
+        let url = URL(string: "http://127.0.0.1:\(origin.port)/resumed-large.mkv")!
+        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+
+        let headBound = DemuxerOpenProfile.resumedHeadFetchBytes
+        let reader = AVIOReader(
+            url: url,
+            label: "resumed-large",
+            boundedInitialFetch: headBound,
+            connStallTimeout: 2.0,
+            heldConnection: true,
+            backoffScale: 0.02)
+        defer { reader.markClosed(); reader.close() }
+        reader.playIntentProvider = { true }
+        try reader.open()
+        // Wait for the 4 MiB bounded open request to finish completely into the 16 MiB window.
+        try await waitFor { !reader.hasLiveConnectionForTesting }
+        #expect(origin.requests.count == 1)
+        #expect(origin.requests.first?.rawHeader == "bytes=0-\(headBound - 1)")
+
+        // Read 1 MiB inside [0, 4 MiB) during open phase (simulating avformat header parsing).
+        // `undrained` is ~3 MiB <= winLowWater (8 MiB), yet NO continuation GET at 4 MiB may fire!
+        let parsedBytes: Int = await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 256 * 1024)
+                defer { buf.deallocate() }
+                var got = 0
+                while got < 1024 * 1024 {
+                    let n = reader.read(into: buf, size: 256 * 1024)
+                    if n <= 0 { break }
+                    got += Int(n)
+                }
+                continuation.resume(returning: got)
+            }
+        }
+        #expect(parsedBytes == 1024 * 1024)
+        #expect(origin.requests.count == 1,
+                "Expected zero proactive continuation GETs after bounded 4 MiB resumed head during open, got \(origin.requests.map { $0.rawHeader ?? "nil" })")
+
+        // Seeking directly to resume offset opens exactly ONE open-ended stream.
+        let resumedBytes: Int = await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
+                defer { buf.deallocate() }
+                _ = reader.seek(offset: 32 * 1024 * 1024, whence: SEEK_SET)
+                let n = reader.read(into: buf, size: 64 * 1024)
+                continuation.resume(returning: Int(max(0, n)))
+            }
+        }
+        #expect(resumedBytes == 64 * 1024)
+        #expect(origin.requests.count == 2)
+        #expect(origin.requests.last?.end == nil,
+                "Expected open-ended Range after seeking to resume position, got \(origin.requests.last?.rawHeader ?? "nil")")
+    }
+
+    @Test("held serial origin serves resident SourceByteStore hits on backward seek with zero reconnects",
+          .timeLimit(.minutes(2)))
+    func heldSerialOriginServesResidentStoreHitWithoutReconnecting() async throws {
+        let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize) { _, _ in .fast }
+        let origin = try #require(originMaybe)
+        defer { origin.stop() }
+
+        let url = URL(string: "http://127.0.0.1:\(origin.port)/resident-hit.mkv")!
+        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+
+        let store = SourceByteStore.forSession(url: url, memoryBudgetBytes: 16 * 1024 * 1024)
+        let reader = AVIOReader(
+            url: url,
+            label: "resident-hit",
+            connStallTimeout: 2.0,
+            heldConnection: true,
+            backoffScale: 0.02,
+            sourceByteStore: store)
+        defer { reader.markClosed(); reader.close() }
+        reader.playIntentProvider = { true }
+        try reader.open()
+
+        // Read 128 KiB at byte 0 (populates store[0..<128 KiB]), then seek far forward to 32 MiB
+        // (shifts window to 32 MiB), then seek back to byte 0: MUST hit resident store with 0 new GETs.
+        let (reqCountBeforeBackSeek, reqCountAfterBackSeek, backRead) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(Int, Int, Int), Never>) in
+            Thread.detachNewThread {
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
+                defer { buf.deallocate() }
+                _ = reader.read(into: buf, size: 64 * 1024)
+                _ = reader.read(into: buf, size: 64 * 1024)
+                reader.markOpenPhaseFinished()
+                _ = reader.seek(offset: 32 * 1024 * 1024, whence: SEEK_SET)
+                _ = reader.read(into: buf, size: 64 * 1024)
+                let before = origin.requests.count
+                _ = reader.seek(offset: 0, whence: SEEK_SET)
+                let n = reader.read(into: buf, size: 64 * 1024)
+                let after = origin.requests.count
+                continuation.resume(returning: (before, after, Int(max(0, n))))
+            }
+        }
+        #expect(backRead == 64 * 1024)
+        #expect(reqCountAfterBackSeek == reqCountBeforeBackSeek,
+                "Resident SourceByteStore hit on held serial origin must not open a new Range request")
     }
 }
