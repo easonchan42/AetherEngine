@@ -2161,6 +2161,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
             }
             sourceBitrate = dem.bitRate
 
+            // AE#585: everything from here to the cursor reset in step 6 is index/head work, and it
+            // ends where it began. Bracketing BEFORE `decideCompositionOffsetRepair()` prevents a
+            // head-packet peek from wiping `headSpan` prematurely right before `cuePrewarm`.
+            dem.beginIndexPass()
+
             // #409: settle the composition-offset repair while the demuxer still stands at the head.
             // It reads a short sample and holds those packets, so nothing is consumed; doing it later
             // would sample wherever the prewarm left the source, and hand the producer a head that is
@@ -2168,17 +2173,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // a repaired stream and the container's own index have to describe one ladder.
             dem.decideCompositionOffsetRepair()
 
-            // AE#585: everything from here to the cursor reset in step 6 is index work, and it ends
-            // where it began. Without this bracket the prewarm's read of the index reads as
-            // playback moving away, the retained head is released, and playback's first read at
-            // offset zero re-fetches the bytes the open (or the warm) already paid for.
-            dem.beginIndexPass()
-
-            // AE#1236: a Matroska file that keeps a longer source's timestamps can declare its end
-            // timestamp as its Duration. The last cluster settles which, before the parked-plan check and
-            // the index verdict below compare against the duration. The cursor is reset in step 6 anyway.
-            dem.settleAmbiguousDurationFromTail()
-            durationSeconds = dem.duration
+            // AE#1236: only run the tail-cluster scan BEFORE `cuePrewarm` when a parked unindexed
+            // record will skip `cuePrewarm` anyway and needs the settled duration for its match check.
+            // Otherwise let `cuePrewarm` load Matroska Cues first (1 EOF GET); Cues usually settle an
+            // ambiguous duration directly so `settleAmbiguousDurationFromTail()` below becomes a 0-GET
+            // no-op instead of issuing a second EOF GET.
+            if parkedCandidate?.unindexedSource != nil {
+                dem.settleAmbiguousDurationFromTail()
+                durationSeconds = dem.duration
+            }
 
             // 2. Prewarm Matroska Cues (or the ASF index) so libavformat's keyframe index is populated.
             //    Bounded: an out-of-bounds Cues index can still degrade into a long scan; abort past the
@@ -2252,9 +2255,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 }
             }
 
-            // AE#1236: where the tail left it open, the loaded Cues can still tell an ffmpeg-written
-            // Matroska Duration (the end timestamp) from a span. Read it again before the plan uses it.
-            let indexedDuration = dem.duration
+            // AE#1236: check the loaded Cues first; only if duration is still ambiguous (e.g. Cue-less
+            // or single-GOP Matroska, or cuePrewarm was skipped) scan the tail cluster — reusing any
+            // tail bytes already cached by cuePrewarm.
+            var indexedDuration = dem.duration
+            if indexedDuration == durationSeconds {
+                dem.settleAmbiguousDurationFromTail()
+                indexedDuration = dem.duration
+            }
             if indexedDuration != durationSeconds {
                 EngineLog.emit("[HLSVideoEngine] duration after the index load: "
                     + "\(String(format: "%.3f", durationSeconds))s -> \(String(format: "%.3f", indexedDuration))s (AE#1236)")

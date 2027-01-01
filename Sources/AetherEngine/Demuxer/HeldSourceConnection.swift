@@ -58,6 +58,18 @@ final class HeldSourceConnection: @unchecked Sendable {
     private static let readTimeout: TimeInterval = 30
     private static let writeTimeout: TimeInterval = 20
 
+    /// Process-wide stream-task session reused across held connections instead of allocating and
+    /// invalidating a fresh `URLSession` + `OperationQueue` on every request. Follows
+    /// `EngineNetwork.proxyConfigurations` and `networkServiceType` (AE#1196, AE#1352) via `Lease`.
+    private static let sharedStreamSession = EngineNetwork.SharedSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = HeldSourceConnection.readTimeout
+        configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
+        return URLSession(configuration: EngineNetwork.configure(configuration),
+                          delegate: EngineTLS.sessionDelegate,
+                          delegateQueue: AVIOReader.makePlaybackDelegateQueue())
+    }
+
     /// How a body's end is recognised, which is the part `URLSession` would otherwise do.
     fileprivate enum BodyFraming {
         /// `Content-Length` bytes remain.
@@ -99,7 +111,7 @@ final class HeldSourceConnection: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var _cancelled = false
-    private var session: URLSession?
+    private var sessionLease: EngineNetwork.Lease?
     private var task: URLSessionStreamTask?
     /// Wire bytes read past the response head, still to be unframed.
     private var pending = Data()
@@ -157,13 +169,12 @@ final class HeldSourceConnection: @unchecked Sendable {
         }
         _cancelled = true
         let task = self.task
-        let session = self.session
         self.task = nil
-        self.session = nil
+        self.sessionLease = nil
         stateLock.unlock()
         task?.closeRead()
         task?.closeWrite()
-        session?.invalidateAndCancel()
+        task?.cancel()
     }
 
     // MARK: - The loop
@@ -227,22 +238,17 @@ final class HeldSourceConnection: @unchecked Sendable {
         let secure = scheme == "https"
         let port = target.port ?? (secure ? 443 : 80)
 
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = Self.readTimeout
-        configuration.timeoutIntervalForResource = .greatestFiniteMagnitude
-        // AE#1196: a stream task follows the session's proxy configurations like a data task does.
-        let session = URLSession(configuration: EngineNetwork.configure(configuration),
-                                 delegate: EngineTLS.sessionDelegate,
-                                 delegateQueue: AVIOReader.makePlaybackDelegateQueue())
-        let task = session.streamTask(withHostName: host, port: port)
+        // AE#1196: reuse the shared stream session (rebuilt automatically on proxy/service-type changes).
+        let lease = Self.sharedStreamSession.lease()
+        let task = lease.session.streamTask(withHostName: host, port: port)
 
         stateLock.lock()
         if _cancelled {
             stateLock.unlock()
-            session.invalidateAndCancel()
+            task.cancel()
             throw CancellationError()
         }
-        self.session = session
+        self.sessionLease = lease
         self.task = task
         pending = Data()
         stateLock.unlock()
@@ -389,14 +395,13 @@ final class HeldSourceConnection: @unchecked Sendable {
     private func closeSocket() {
         stateLock.lock()
         let task = self.task
-        let session = self.session
         self.task = nil
-        self.session = nil
+        self.sessionLease = nil
         pending = Data()
         stateLock.unlock()
         task?.closeRead()
         task?.closeWrite()
-        session?.invalidateAndCancel()
+        task?.cancel()
     }
 }
 

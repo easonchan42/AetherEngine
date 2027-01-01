@@ -1719,7 +1719,9 @@ public final class Demuxer: @unchecked Sendable {
             if idx >= 0, let codecpar = ctx.pointee.streams[Int(idx)]?.pointee.codecpar {
                 DolbyVisionRecordAudit.addRecordIfProfile5(
                     codecpar: codecpar, url: source.url, extraHeaders: source.headers,
-                    decryption: openProfile.decryption)
+                    decryption: openProfile.decryption,
+                    demuxer: self, videoStreamIndex: idx,
+                    sourceByteStore: openProfile.sourceByteStore)
             }
         }
     }

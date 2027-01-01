@@ -51,6 +51,13 @@ final class OriginRequestBudget: @unchecked Sendable {
     private static let firstQuietPeriod: TimeInterval = 2
     private static let maximumQuietPeriod: TimeInterval = 15
     private static let quietSecondsToDisarm: TimeInterval = 60
+    /// Burst-rate guard for explicit single-slot (`hostLimit == 1`) origins that throttle via slow
+    /// 206 bodies rather than 429/503: 4 opens inside 4 s pass unpaced (cold/resumed open + index),
+    /// while the 5th+ rapid open arms gentle pacing automatically.
+    static let serialBurstWindowSeconds: TimeInterval = 4.0
+    static let serialBurstThreshold = 4
+    static let serialBurstQuietSeconds: TimeInterval = 1.0
+    static let defaultThrottleQuietSeconds: TimeInterval = 2.0
     /// Longest single wait a paced caller takes before re-reading the books. Only an injected clock
     /// needs this to be shorter than the whole debt: a clock that moves without the wall clock
     /// cannot shorten a wait that has already been entered.
@@ -237,11 +244,13 @@ final class OriginRequestBudget: @unchecked Sendable {
 
     private final class SingleWaiter {
         let seq: UInt64
+        let paceSerialBurst: Bool
         let semaphore = DispatchSemaphore(value: 0)
         var active = true
 
-        init(seq: UInt64) {
+        init(seq: UInt64, paceSerialBurst: Bool = false) {
             self.seq = seq
+            self.paceSerialBurst = paceSerialBurst
         }
     }
 
@@ -272,6 +281,12 @@ final class OriginRequestBudget: @unchecked Sendable {
         var learnedLimit: Int?
         var refusals = 0
         var lastRefusalAt: DispatchTime?
+        /// Most recent time the pacer was armed (by a 429/503 refusal, a slow-206 throttle signal,
+        /// or a serial-origin open burst). Kept separate from `lastRefusalAt` so `refusedRecently`
+        /// continues to report only real HTTP refusals.
+        var lastPacerArmAt: DispatchTime?
+        /// Recent request-grant timestamps on explicit `hostLimit == 1` origins for burst detection.
+        var recentSerialGrants: [DispatchTime] = []
         /// nil `quietUntil` means the request-rate pacer is inert. The bucket remains untouched
         /// until the first refusal so an unmetered origin keeps its old request shape exactly.
         var tokens = 0.0
@@ -380,6 +395,13 @@ final class OriginRequestBudget: @unchecked Sendable {
             if let theirs = joining.lastRefusalAt {
                 merged.lastRefusalAt = merged.lastRefusalAt.map { max($0, theirs) } ?? theirs
             }
+            if let theirArm = joining.lastPacerArmAt {
+                merged.lastPacerArmAt = merged.lastPacerArmAt.map { max($0, theirArm) } ?? theirArm
+            }
+            if !joining.recentSerialGrants.isEmpty {
+                merged.recentSerialGrants.append(contentsOf: joining.recentSerialGrants)
+                merged.recentSerialGrants.sort()
+            }
             if let theirQuiet = joining.quietUntil {
                 if let ourQuiet = merged.quietUntil {
                     merged.tokens = min(merged.tokens, joining.tokens)
@@ -443,10 +465,37 @@ final class OriginRequestBudget: @unchecked Sendable {
     }
 
     private func disarmPacerIfQuietLocked(_ state: inout OriginState, at instant: DispatchTime) {
-        guard state.quietUntil != nil, let refusedAt = state.lastRefusalAt,
-              Self.elapsedSeconds(from: refusedAt, to: instant) >= Self.quietSecondsToDisarm
+        guard state.quietUntil != nil else { return }
+        let armedAt: DispatchTime?
+        if let r = state.lastRefusalAt, let p = state.lastPacerArmAt {
+            armedAt = max(r, p)
+        } else {
+            armedAt = state.lastPacerArmAt ?? state.lastRefusalAt
+        }
+        guard let armedAt,
+              Self.elapsedSeconds(from: armedAt, to: instant) >= Self.quietSecondsToDisarm
         else { return }
         disarmPacerLocked(&state)
+    }
+
+    /// Record a granted request on an explicit `hostLimit == 1` origin and arm gentle pacing when a
+    /// rapid burst (>= `serialBurstThreshold` grants within `serialBurstWindowSeconds`) is detected,
+    /// even when the origin never returned HTTP 429/503. Caller holds `lock`.
+    private func noteSerialGrantAndCheckBurstLocked(_ state: inout OriginState, at instant: DispatchTime) {
+        guard state.hostLimit == 1 else { return }
+        state.recentSerialGrants.removeAll {
+            Self.elapsedSeconds(from: $0, to: instant) > Self.serialBurstWindowSeconds
+        }
+        state.recentSerialGrants.append(instant)
+        guard state.recentSerialGrants.count > Self.serialBurstThreshold,
+              quietPeriodCapForTesting != 0 else { return }
+        let quiet = quietPeriodCapForTesting.map { min(Self.serialBurstQuietSeconds, $0) }
+            ?? Self.serialBurstQuietSeconds
+        state.lastPacerArmAt = instant
+        state.tokens = 0
+        state.lastRefillAt = instant
+        let until = instant + quiet
+        state.quietUntil = state.quietUntil.map { max($0, until) } ?? until
     }
 
     private func refillPacerLocked(_ state: inout OriginState, at instant: DispatchTime) {
@@ -501,13 +550,16 @@ final class OriginRequestBudget: @unchecked Sendable {
     }
 
     private func grantAllLocked(_ pairs: [(head: String, raw: String)], label: String,
-                                waitedMs: Double, granted: Bool) -> [Ticket] {
+                                waitedMs: Double, granted: Bool,
+                                paceSerialBurst: Bool = false) -> [Ticket] {
+        let instant = now()
         var tickets: [Ticket] = []
         tickets.reserveCapacity(pairs.count)
         for (head, raw) in pairs {
             var state = origins[head] ?? OriginState()
             state.inflight += 1
             state.peakInflight = max(state.peakInflight, state.inflight)
+            if paceSerialBurst { noteSerialGrantAndCheckBurstLocked(&state, at: instant) }
             origins[head] = state
             tickets.append(Ticket(key: raw, label: label, waitedMs: waitedMs, granted: granted))
         }
@@ -641,6 +693,7 @@ final class OriginRequestBudget: @unchecked Sendable {
                     state.waiters.removeAll { $0 === w }
                     state.inflight += 1
                     state.peakInflight = max(state.peakInflight, state.inflight)
+                    if w.paceSerialBurst { noteSerialGrantAndCheckBurstLocked(&state, at: now()) }
                     origins[head] = state
                     availCache[head] = cur - 1
                     woken.append(w.semaphore)
@@ -770,6 +823,7 @@ final class OriginRequestBudget: @unchecked Sendable {
     func acquire(for url: URL, label: String, timeout: TimeInterval,
                  allowOvercommit: Bool = true,
                  overcommit: OvercommitPolicy? = nil,
+                 paceSerialBurst: Bool = false,
                  abortSignal: AbortSignal? = nil,
                  shouldAbort: (() -> Bool)? = nil,
                  position: QueuePosition? = nil) -> Ticket? {
@@ -837,11 +891,12 @@ final class OriginRequestBudget: @unchecked Sendable {
             state = origins[key] ?? state
             state.inflight += 1
             state.peakInflight = max(state.peakInflight, state.inflight)
+            if paceSerialBurst { noteSerialGrantAndCheckBurstLocked(&state, at: now()) }
             origins[key] = state
             lock.unlock()
             return Ticket(key: raw, label: label, waitedMs: pacedMs, granted: true)
         }
-        let waiter = SingleWaiter(seq: enqueueSeqLocked(position))
+        let waiter = SingleWaiter(seq: enqueueSeqLocked(position), paceSerialBurst: paceSerialBurst)
         let semaphore = waiter.semaphore
         state.waiters.append(waiter)
         origins[key] = state
@@ -1027,6 +1082,7 @@ final class OriginRequestBudget: @unchecked Sendable {
         disarmPacerIfQuietLocked(&state, at: instant)
         state.refusals += 1
         state.lastRefusalAt = instant
+        state.lastPacerArmAt = instant
         state.refusalStreak += 1
         // A cap of zero means "do not arm at all", not "arm with a zero quiet period": arming empties
         // the bucket, and an empty bucket alone still costs two seconds a request at the refill rate.
@@ -1056,6 +1112,29 @@ final class OriginRequestBudget: @unchecked Sendable {
                 category: .demux)
         }
         return limitNow
+    }
+
+    /// Arm the request-rate pacer for an origin that is silently throttling (e.g. slow ~180 KB/s
+    /// HTTP 206 bodies or repeated unplanned mid-stream drops) without ever returning HTTP 429/503.
+    /// Does not increment `refusals` or fabricate a refusal timestamp.
+    func noteThrottle(for url: URL, quietSeconds: TimeInterval = OriginRequestBudget.defaultThrottleQuietSeconds) {
+        guard let raw = Self.originKey(for: url) else { return }
+        let instant = now()
+        lock.lock()
+        let key = headLocked(raw)
+        var state = origins[key] ?? OriginState()
+        disarmPacerIfQuietLocked(&state, at: instant)
+        state.lastPacerArmAt = instant
+        if quietPeriodCapForTesting != 0 {
+            state.tokens = 0
+            state.lastRefillAt = instant
+            let asked = max(0, quietSeconds)
+            let effective = quietPeriodCapForTesting.map { min(asked, $0) } ?? asked
+            let until = instant + effective
+            state.quietUntil = state.quietUntil.map { max($0, until) } ?? until
+        }
+        origins[key] = state
+        lock.unlock()
     }
 
     /// Record that a refusal happened while fetching this source, WITHOUT touching the concurrency

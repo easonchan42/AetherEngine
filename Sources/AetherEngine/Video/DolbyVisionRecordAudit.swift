@@ -244,14 +244,17 @@ public enum DolbyVisionRecordAudit {
         return true
     }
 
-    /// Run the recordless audit on a freshly probed video stream: when it is a candidate, read the first
-    /// RPU from a second open of `url` and add the Profile 5 record if it says so. Called by the demuxer
-    /// at the end of its own probe, so the load, the HLS producer's own open and every rebuild see the
-    /// same stream and none of them needs the verdict carried to it. A failed read is no evidence.
+    /// Run the recordless audit on a freshly probed video stream: when it is a candidate, inspect the
+    /// first RPU — peeking the already-open `demuxer` when supplied (zero second open / zero extra
+    /// upstream GETs, safe on serial origins) or opening `url` sharing `sourceByteStore` otherwise —
+    /// and add the Profile 5 record if it says so. A failed read is no evidence.
     @discardableResult
     static func addRecordIfProfile5(
         codecpar: UnsafeMutablePointer<AVCodecParameters>, url: URL, extraHeaders: [String: String],
-        decryption: ClearKeyDecryption? = nil
+        decryption: ClearKeyDecryption? = nil,
+        demuxer: Demuxer? = nil,
+        videoStreamIndex: Int32 = -1,
+        sourceByteStore: SourceByteStore? = nil
     ) -> Bool {
         let hasRecord = (0..<Int(codecpar.pointee.nb_coded_side_data)).contains {
             codecpar.pointee.coded_side_data?[$0].type == AV_PKT_DATA_DOVI_CONF
@@ -261,8 +264,15 @@ public enum DolbyVisionRecordAudit {
             pixelFormat: codecpar.pointee.format,
             colorTransfer: codecpar.pointee.color_trc, colorMatrix: codecpar.pointee.color_space,
             colorPrimaries: codecpar.pointee.color_primaries) else { return false }
-        let rpu = rpuProfileOfSource(
-            url: url, extraHeaders: extraHeaders, decryption: decryption, packetBudget: recordlessPacketBudget)
+        let rpu: Int?
+        if let demuxer, videoStreamIndex >= 0 {
+            rpu = rpuProfile(peeking: demuxer, videoStreamIndex: videoStreamIndex,
+                             packetBudget: recordlessPacketBudget)
+        } else {
+            rpu = rpuProfileOfSource(
+                url: url, extraHeaders: extraHeaders, decryption: decryption,
+                sourceByteStore: sourceByteStore, packetBudget: recordlessPacketBudget)
+        }
         guard rpuProvesProfile5(rpu), synthesizeProfile5Record(codecpar) else {
             EngineLog.emit(
                 "[AetherEngine] AE#recordless: untagged 10-bit HEVC with no DV record, RPU "
@@ -293,25 +303,74 @@ public enum DolbyVisionRecordAudit {
     /// opened, carries no video, or holds no parseable RPU in its first frames, which all mean the same
     /// thing to the caller: the record stands.
     ///
-    /// A second open rather than a read from the session's own probe demuxer, because that demuxer is
-    /// handed to the software path as it stands and packets taken out of it here would be packets that
-    /// path never sees. The audit is gated on `recordIsContradicted`, so this cost is paid by the one
-    /// class of source that is already broken without it, and by no other.
+    /// Shares `sourceByteStore` when supplied so a side audit reads resident bytes instead of opening
+    /// a competing connection. Prefer `rpuProfile(peeking:videoStreamIndex:)` whenever a demuxer is
+    /// already open so zero extra opens occur on serial/held origins.
     static func rpuProfileOfSource(
         url: URL, extraHeaders: [String: String], decryption: ClearKeyDecryption? = nil,
+        sourceByteStore: SourceByteStore? = nil,
         packetBudget: Int = auditPacketBudget
     ) -> Int? {
+        if sourceByteStore == nil, OriginRequestBudget.shared.requiresSerialRequests(url) {
+            if let snap = OriginRequestBudget.shared.snapshot(for: url), snap.inflight >= 1 {
+                return nil
+            }
+        }
         let demuxer = Demuxer()
         defer { demuxer.close() }
         do {
             try demuxer.open(
                 url: url, extraHeaders: extraHeaders,
                 profile: .dolbyVisionRecordAuditDemuxer(callerProbesize: nil, callerMaxAnalyzeDuration: nil)
-                    .withDecryption(decryption))
+                    .withDecryption(decryption)
+                    .withSourceByteStore(sourceByteStore))
         } catch {
             return nil
         }
         return rpuProfile(walking: demuxer, packetBudget: packetBudget)
+    }
+
+    /// Peeks the first video packets of an already-open demuxer without consuming them (playback
+    /// receives the exact same packets next) and returns the first parseable RPU profile. Avoids
+    /// opening a second concurrent `Demuxer` / HTTP connection on serial or held origins.
+    static func rpuProfile(
+        peeking demuxer: Demuxer,
+        videoStreamIndex: Int32,
+        packetBudget: Int = auditPacketBudget,
+        byteBudget: Int64 = Int64(walkByteBudget)
+    ) -> Int? {
+        guard videoStreamIndex >= 0, let stream = demuxer.stream(at: videoStreamIndex) else { return nil }
+        let codecpar = stream.pointee.codecpar
+        let framing = A53SEIParser.nalFraming(
+            codec: .hevc, extradata: codecpar?.pointee.extradata,
+            size: Int(codecpar?.pointee.extradata_size ?? 0))
+        demuxer.beginInputByteBudget(byteBudget)
+        defer { demuxer.endInputByteBudget() }
+
+        let (fuse, overflow) = packetBudget.multipliedReportingOverflow(by: foreignPacketFuseMultiplier)
+        let maxPackets = overflow ? Int.max : fuse
+        var walked = 0
+        var packetsRead = 0
+        var bytesRead = 0
+        var found: Int?
+        try? demuxer.peekPackets(maxPackets: maxPackets) { packet in
+            if walkExhausted(packetsRead: packetsRead, bytesRead: bytesRead, packetBudget: packetBudget) {
+                return true
+            }
+            packetsRead += 1
+            bytesRead += Int(max(packet.pointee.size, 0))
+            guard packet.pointee.stream_index == videoStreamIndex else {
+                return walkExhausted(packetsRead: packetsRead, bytesRead: bytesRead, packetBudget: packetBudget)
+            }
+            walked += 1
+            if let profile = rpuProfile(packet, framing: framing) {
+                found = profile
+                return true
+            }
+            return walked >= packetBudget
+                || walkExhausted(packetsRead: packetsRead, bytesRead: bytesRead, packetBudget: packetBudget)
+        }
+        return found
     }
 
     /// The walk over an opened demuxer, split out so a test can hand it a counting reader.

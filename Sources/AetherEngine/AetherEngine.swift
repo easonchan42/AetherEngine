@@ -6379,16 +6379,17 @@ public final class AetherEngine: ObservableObject {
                 // residual or an NLQ and the RPU is therefore proof rather than a guess. Gated on that
                 // pairing, so no other source reads a packet here. `.url` only: a custom reader has no
                 // second open to give, and live is not a class this was reported on.
-                if case .url(let auditURL) = source, !options.isLive,
+                if case .url = source, !options.isLive,
                    DolbyVisionRecordAudit.recordIsContradicted(
                        codecID: detectedCodecID, dvProfile: detectedDVProfileNum,
                        colorTransfer: stream.pointee.codecpar.pointee.color_trc,
                        colorMatrix: stream.pointee.codecpar.pointee.color_space) {
-                    let auditHeaders = options.httpHeaders
-                    let auditKeys = options.decryption
-                    detectedDVRPUProfile = await BlockingWork.detached(priority: .userInitiated) {
-                        DolbyVisionRecordAudit.rpuProfileOfSource(
-                            url: auditURL, extraHeaders: auditHeaders, decryption: auditKeys)
+                    let rpuWalkIndex = videoIdx
+                    detectedDVRPUProfile = await BlockingWork.detached(priority: .userInitiated) { [probe] in
+                        probe.beginIndexPass()
+                        defer { probe.endIndexPass() }
+                        return DolbyVisionRecordAudit.rpuProfile(
+                            peeking: probe, videoStreamIndex: rpuWalkIndex)
                     }.value
                     correctedDVProfile = DolbyVisionRecordAudit.correctedProfile(
                         record: detectedDVProfileNum, rpu: detectedDVRPUProfile)
@@ -6413,7 +6414,9 @@ public final class AetherEngine: ObservableObject {
                         || probe.joinsDolbyVisionEnhancementLayer) {
                     let rpuWalkIndex = videoIdx
                     let missing = await BlockingWork.detached(priority: .userInitiated) { [probe] in
-                        DolbyVisionRecordAudit.headLacksRPU(demuxer: probe, videoStreamIndex: rpuWalkIndex)
+                        probe.beginIndexPass()
+                        defer { probe.endIndexPass() }
+                        return DolbyVisionRecordAudit.headLacksRPU(demuxer: probe, videoStreamIndex: rpuWalkIndex)
                     }.value
                     detectedDVRPUMissing = missing == true
                     if missing != false {

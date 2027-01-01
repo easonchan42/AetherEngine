@@ -737,6 +737,22 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private static let shortFetchSlotWaitSeconds: TimeInterval = 4
     // Keep this many bytes behind the cursor for small matroska backward re-reads.
     private static let winLookback = 2 * 1024 * 1024
+    // Serial origins (e.g. Quark/AList, maxConcurrentSourceRequests == 1) cannot fall back to
+    // 4 MiB detour fetches on a backward miss, so keep a wider 4 MiB lookback in RAM.
+    private static let winLookbackSerial = 4 * 1024 * 1024
+    // Pre-cushion applied to serial-origin seekReconnect offsets so FFmpeg's 1 B / 16 KB / 128 KB
+    // backward probes around a seek target (RMVB INDX, MKV Cues/Tags, binary search) hit RAM with
+    // zero extra HTTP GETs.
+    static let serialSeekBackAlignBytes: Int64 = 512 * 1024
+    static let serialNearEOFBackAlignBytes: Int64 = 1024 * 1024
+    private static let nearEOFRetainMaxBytes: Int64 = 2 * 1024 * 1024
+    private static let recentSeekSpanMaxBytes = 2 * 1024 * 1024
+    private static let recentSeekSpanCap = 2
+    // Sustained slow-206 throughput threshold for silently throttled held serial origins (~180 KB/s
+    // Quark throttle) to arm `OriginRequestBudget` pacing without waiting for HTTP 429/503.
+    private static let slowDeliveryThrottleFloorBytesPerSecond: Double = 350_000
+    private static let slowDeliveryMinBytes: Int64 = 512 * 1024
+    private static let slowDeliveryMinSeconds: Double = 2.0
     // Trim in batches to avoid O(n^2) memmove storm on every 256 KB read.
     private static let winTrimBatch = 4 * 1024 * 1024
     /// Keep complete blocks closest to the cursor. Only the last block at EOF can be short.
@@ -1207,6 +1223,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var rangeProbe: RangeHonestyProbe?
     /// Connections that carried a `RangeHonestyProbe`, for the tests. winCond-guarded.
     private var rangeProbesStarted = 0
+    /// Latched once a `RangeHonestyProbe` has confirmed this reader's origin honours byte offsets.
+    /// Avoids repeating redundant 4 KiB rewinds on serial/held origins after validation. winCond-guarded.
+    private var rangeHonestyVerified = false
     /// AE#958: latched once a ranged answer carried bytes other than the ones it claimed. Every
     /// read fails from there: nothing this origin sends past byte 0 can be placed. winCond-guarded.
     private var rangeAnswersFabricated = false
@@ -1240,6 +1259,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var staleGenDroppedBytes: Int64 = 0
     private var connStartedAt = DispatchTime.now()
     private var connFirstDataSeen = false
+    /// Once-per-generation latch for reporting sustained slow-206 throttling to `OriginRequestBudget`.
+    /// winCond-guarded.
+    private var connSlowDeliveryNoted = false
     /// AE#925 (winCond-guarded): the body of a live text suspect, held outside the window until it
     /// is complete or its connection ends. Tagged with its generation, because a connection can be
     /// abandoned by a generation bump that starts no new one, and a held body must never swallow
@@ -1274,6 +1296,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // `trickleFloorBytes` (or completes a planned range/backpressure end) so origins delivering
     // `[minReconnectProgress, trickleFloorBytes)` cannot oscillate at streak 0..1 forever.
     private var trickleStreak = 0
+    // Consecutive unplanned mid-stream VOD drops (even after delivering >= minReconnectProgress),
+    // preventing 0ms immediate reconnect storms when an origin drops connections mid-body.
+    // Demux-thread-only.
+    private var unplannedDropStreak = 0
     // AE#792: consecutive 401/403 ends on one credential. Survives seekReconnect like the rate-limit
     // streak, resets on real read progress and whenever the header store's revision moves.
     private var credentialRefusalStreak = 0
@@ -1326,6 +1352,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// reads elsewhere (the HDR10+ head scan loads the Cues and meets the end of the file). winCond-guarded.
     private var startSpan: ResidentSpan?
     private var startSpanConnected = false
+    /// Lightweight recent seek-window retention for serial origins without a `SourceByteStore`,
+    /// preserving small unaligned windows across seek jumps so micro-backward probes hit RAM.
+    /// winCond-guarded.
+    private var recentSeekSpans: [ResidentSpan] = []
 
     /// Measured EWMA delivery rate in bytes per second across persistent deliveries.
     /// Zero until enough body bytes have been observed.
@@ -2893,6 +2923,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         headSpanCheckTail = nil
         startSpan = nil
         tailSpan = nil
+        recentSeekSpans.removeAll()
         fragmentHeaders = nil
         fragmentHeadersIndexPrefix = Data()
         openPhaseActive = false
@@ -3142,7 +3173,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                tailSpan?.covers(spanPos) != true {
                 startSpan = nil
             }
-            if !windowCanServe, !headSpan.isEmpty || tailSpan != nil || startSpan != nil,
+            if !windowCanServe, !headSpan.isEmpty || tailSpan != nil || startSpan != nil || !recentSeekSpans.isEmpty,
                let served = serveFromResidentSpansLocked(into: buf.advanced(by: totalRead),
                                                         maxLen: requestSize - totalRead,
                                                         at: spanPos) {
@@ -3331,7 +3362,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // still reconnects here, unpaced and off the books.
             let endedUnplanned = connEnded && !connEndedAtRangeEnd && !connEndedByBackpressure
             let endedInError = endedUnplanned
-                && (!connFirstDataSeen || connEndedByTrickle || (isLive && genDeliveredBytes <= Self.liveTextNoticeMaxBytes))
+                && (!isLive || !connFirstDataSeen || connEndedByTrickle || genDeliveredBytes <= Self.liveTextNoticeMaxBytes)
             if activeTransfer == nil, !connEndedByBackpressure, !windowCanServe, !endedInError {
                 let target = position
                 // Free, but not always planned: a live connection that broke (transport error,
@@ -3468,7 +3499,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 window.copyBytes(to: buf.advanced(by: totalRead), from: posInWindow, count: copyNow)
                 position = curPosition + Int64(copyNow)
                 totalRead += copyNow
-                trimWindowLocked()
+                trimWindowLocked(serial: serialOrigin)
                 // "Real progress" is the CURRENT generation having delivered — draining read-ahead
                 // is not. An unguarded reset here ran in the same iteration as the faulted-refill
                 // decision below, so a connection-capped origin refusing every replacement was
@@ -3486,6 +3517,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     if !connEndedByTrickle,
                        (connEndedAtRangeEnd || connEndedByBackpressure || genDeliveredBytes >= Int64(winHighWater)) {
                         trickleStreak = 0
+                        unplannedDropStreak = 0
                     }
                     rateLimitStreak = 0             // real progress clears the 429 give-up streak (#71)
                     credentialRefusalStreak = 0     // and the credential one (#792)
@@ -3736,7 +3768,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 }
                 return totalRead > 0 ? Int32(totalRead) : -1
             }
-            let backoffStreak = refusal.streak
+            let backoffStreak: Int
+            if !isLive && !isRateLimited && !isCredentialRefusal && !endedByTrickle {
+                unplannedDropStreak += 1
+                backoffStreak = max(refusal.streak, unplannedDropStreak)
+                if serialOrigin, unplannedDropStreak >= 2 {
+                    OriginRequestBudget.shared.noteThrottle(for: requestURL())
+                }
+            } else {
+                backoffStreak = refusal.streak
+            }
             EngineLog.emit("[AVIOReader] \(label) conn ended at offset \(frontier) status=\(status), reconnecting (streak=\(backoffStreak) retryAfter=\(retryAfter)s)", category: .demux)
             lastUnplannedReconnectAt = Date()
             emitNetworkPhase(.reconnecting)   // unplanned reconnect now in flight (#85)
@@ -3763,27 +3804,81 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// lower bound but backing storage grows with count.setter in appendPersistentData,
     /// leaking ~14 MB/s on 80 Mbps remux (AetherEngine#31). subdata re-bases to compact
     /// storage. Caller holds `winCond`.
-    private func trimWindowLocked() {
+    private func trimWindowLocked(serial: Bool = false) {
+        let lookback = serial ? Self.winLookbackSerial : Self.winLookback
         let behind = Int(position - winStart)
-        let dropThreshold = Self.winLookback + Self.winTrimBatch
+        let dropThreshold = lookback + Self.winTrimBatch
         if behind > dropThreshold {
-            let drop = behind - Self.winLookback
+            let drop = behind - lookback
             window.dropFirst(drop)
             winStart += Int64(drop)
         }
+    }
+
+    /// Computes a back-aligned Range start for serial-origin seek reconnects so FFmpeg's small
+    /// backward probes (1 B / 16 KiB / 128 KiB / Cues+Tags) land inside the fetched window with
+    /// zero extra HTTP GETs, while skipping any prefix already resident in `headSpan` or
+    /// `SourceByteStore`.
+    private func alignedSerialSeekStart(for target: Int64) -> Int64 {
+        guard !isLive, target > 0, originRequiresSerialRequests else { return target }
+        winCond.lock()
+        let inWindow = target >= winStart && target <= winStart + Int64(window.count)
+        let isBackward = target < winStart
+        let inOpenOrIndex = openPhaseActive || indexPassActive
+        let size = fileSize
+        let headCount = Int64(headSpan.count)
+        let seekHeadEarliest: Int64?
+        if !inWindow, size > 0, size - target <= Self.nearEOFRetainMaxBytes,
+           SourcePrewarmPlan.isMatroska(headSpan) {
+            seekHeadEarliest = SourcePrewarmPlan.firstTrailingObject(head: headSpan, headEnd: headCount)
+        } else {
+            seekHeadEarliest = nil
+        }
+        winCond.unlock()
+        guard !inWindow else { return target }
+        if let store = sourceByteStore, store.residentRun(from: target) > 0 {
+            return target
+        }
+        let isNearEOF = size > 0 && size - target <= SourcePrewarmPlan.maxTrailingSpanBytes
+        let cushion = isNearEOF ? Self.serialNearEOFBackAlignBytes : Self.serialSeekBackAlignBytes
+        var start = max(0, target - cushion)
+        // On a post-open forward scrub backed by `SourceByteStore`, stay inside the target's
+        // 4 MiB store block so dipping a few hundred KiB across a block boundary does not
+        // allocate an extra 4 MiB store block and evict resident blocks behind the scrub.
+        // Backward seeks, open/index seeks, and near-EOF seeks always take the full cushion.
+        if !isBackward, !inOpenOrIndex, !isNearEOF, sourceByteStore?.isEnabled == true {
+            let blockFloor = (target / SourceByteStore.blockSize) * SourceByteStore.blockSize
+            start = max(start, blockFloor)
+        }
+        if isNearEOF, let earliest = seekHeadEarliest,
+           earliest < target, size - earliest <= Self.nearEOFRetainMaxBytes {
+            start = min(start, earliest)
+        }
+        if headCount > 0, target >= headCount, start < headCount {
+            start = headCount
+        }
+        if let store = sourceByteStore, start < target {
+            let residentPrefix = store.residentRun(from: start, limit: target)
+            if residentPrefix > 0 {
+                start = min(target, start + residentPrefix)
+            }
+        }
+        return start
     }
 
     /// Intentional reconnect for a seek; clears the unproductive streak.
     private func seekReconnect(at offset: Int64) {
         unproductiveReconnects = 0
         trickleStreak = 0
+        unplannedDropStreak = 0
         bytesAtLastReconnect = cumulativeBytesFetched
         // A reposition starts a new lineage: the faulted-refill pacing belongs to the frontier
         // it was charged at, and holding a seek's refill to it would pace a healthy target.
         winCond.lock()
         nextFaultedRefillAt = .distantPast
         winCond.unlock()
-        startPersistentConnection(at: offset, spillWindowToDetour: true)
+        let effectiveStart = alignedSerialSeekStart(for: offset)
+        startPersistentConnection(at: effectiveStart, spillWindowToDetour: true)
     }
 
     /// Increments the unproductive-reconnect streak (resets if progress exceeded
@@ -3966,7 +4061,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 category: .demux)
             return false
         }
-        let streak = refusal.streak
+        let streak: Int
+        if !isLive && !isRateLimited && !isCredentialRefusal && !trickleEnded {
+            unplannedDropStreak += 1
+            streak = max(refusal.streak, unplannedDropStreak)
+            if originRequiresSerialRequests, unplannedDropStreak >= 2 {
+                OriginRequestBudget.shared.noteThrottle(for: requestURL())
+            }
+        } else {
+            streak = refusal.streak
+        }
         let repinned = isCredentialRefusal ? false : dropPinIfTheRefusalCallsForIt(isRateLimited: isRateLimited)
         lastUnplannedReconnectAt = Date()
         let delay = backoffDelay(streak: repinned ? 0 : streak, retryAfter: retryAfter,
@@ -4981,10 +5085,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         case head(Int)
         case start(Int)
         case tail(Int)
+        case recentSeek(Int)
 
         var bytes: Int {
             switch self {
-            case .head(let n), .start(let n), .tail(let n): return n
+            case .head(let n), .start(let n), .tail(let n), .recentSeek(let n): return n
             }
         }
     }
@@ -5001,6 +5106,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         if let n = startSpan?.serve(into: dst, maxLen: maxLen, at: offset) { return .start(n) }
         if let n = tailSpan?.serve(into: dst, maxLen: maxLen, at: offset) { return .tail(n) }
+        for span in recentSeekSpans.reversed() {
+            if let n = span.serve(into: dst, maxLen: maxLen, at: offset) { return .recentSeek(n) }
+        }
         return nil
     }
 
@@ -5053,17 +5161,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         openEnded: Bool = false,
         spillWindowToDetour: Bool = false
     ) {
+        // Sample outside `winCond` so `OriginRequestBudget.lock` is never taken under `winCond`.
+        let serialOrigin = originRequiresSerialRequests
         winCond.lock()
         connGeneration &+= 1
         let generation = connGeneration
         connHeaderRevision = requestHeaderStore?.revision ?? 0
         // AE#958: ask a few KB early when those KB are already held, so the answer can be checked
         // against them before any of it is kept. Live is exempt: its offsets are bookkeeping.
+        // Held serial origins (e.g. Quark/AList) skip redundant 4 KiB rewinds, and any held/serial
+        // origin skips repeating the probe once already validated.
         var offset = target
         rangeProbe = nil
+        let skipRangeHonestyProbe = (heldConnectionEnabled && serialOrigin)
+            || ((heldConnectionEnabled || serialOrigin) && rangeHonestyVerified)
         // Never down to byte 0: that is the one offset every origin answers truthfully, so it would
         // check nothing and turn a forward request into a restart from the head.
-        if !isLive, target > Int64(Self.rangeCheckBytes), !rangeAnswersFabricated {
+        if !isLive, !skipRangeHonestyProbe, target > Int64(Self.rangeCheckBytes), !rangeAnswersFabricated {
             let n = Self.rangeCheckBytes
             if let held = heldBytesLocked(from: target - Int64(n), count: n) {
                 offset = target - Int64(n)
@@ -5112,6 +5226,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let oldSize = fileSize
         var discarded = ChunkedByteWindow()
         var spill = Int64(0)..<Int64(0)
+        var retainDiscardedAsTail = false
+        var retainDiscardedAsRecentSeek = false
         if target >= winStart, target <= winStart + Int64(window.count) {
             let keep = Int(target - winStart)
             if keep < window.count { window.truncate(to: keep) }
@@ -5122,6 +5238,18 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                sourceByteStore?.isEnabled != true {
                 spill = Self.spillBlockIndices(start: oldStart, count: window.count,
                                                fileSize: oldSize, position: position)
+            }
+            if !isLive, oldSize > 0, !window.isEmpty,
+               oldStart >= oldSize - Self.nearEOFRetainMaxBytes,
+               oldStart + Int64(window.count) >= oldSize,
+               Int64(window.count) <= Self.nearEOFRetainMaxBytes,
+               tailSpan == nil || oldStart < (tailSpan?.start ?? Int64.max) {
+                retainDiscardedAsTail = true
+            }
+            if spillWindowToDetour, !isLive, serialOrigin, sourceByteStore?.isEnabled != true,
+               !window.isEmpty, spill.isEmpty, !retainDiscardedAsTail,
+               oldStart > 0, window.count <= Self.recentSeekSpanMaxBytes {
+                retainDiscardedAsRecentSeek = true
             }
             swap(&discarded, &window)
             winStart = target
@@ -5226,6 +5354,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         connCompletedBySource = false
         connStartedAt = DispatchTime.now()   // #93: time-to-first-data per generation
         connFirstDataSeen = false
+        connSlowDeliveryNoted = false
         throughput.resetInterval()
         lastDeliveryAt = connStartedAt       // #309: the gap is measured from here until data lands
         genDeliveredBytes = 0
@@ -5253,6 +5382,29 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                                     from: Int(start - oldStart), count: length)
             }
             detourCache.insertSpilled(index, block)
+        }
+        if (retainDiscardedAsTail || retainDiscardedAsRecentSeek), !discarded.isEmpty, !isFullyClosed {
+            let length = discarded.count
+            var retained = Data(count: length)
+            retained.withUnsafeMutableBytes { raw in
+                discarded.copyBytes(to: raw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                                    from: 0, count: length)
+            }
+            let span = ResidentSpan(start: oldStart, data: retained)
+            winCond.lock()
+            if !isFullyClosed {
+                if retainDiscardedAsTail,
+                   tailSpan == nil || oldStart < (tailSpan?.start ?? Int64.max) {
+                    tailSpan = span
+                } else if retainDiscardedAsRecentSeek {
+                    recentSeekSpans.removeAll { $0.start == oldStart }
+                    recentSeekSpans.append(span)
+                    if recentSeekSpans.count > Self.recentSeekSpanCap {
+                        recentSeekSpans.removeFirst(recentSeekSpans.count - Self.recentSeekSpanCap)
+                    }
+                }
+            }
+            winCond.unlock()
         }
 
         oldTransfer?.cancelTransfer()
@@ -5337,11 +5489,34 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         let requestURLForBudget = request.url ?? url
         let ticket = OriginRequestBudget.shared.acquire(
             for: requestURLForBudget, label: "\(label)#\(openDiagnosticID) pump", timeout: Self.pumpSlotWaitSeconds,
+            overcommit: .learnedOnly,
+            paceSerialBurst: !isLive,
             shouldAbort: { [weak self] in (self?.isClosed ?? true) || (self?.isReadInterrupted ?? false) })
         // Audit DMX-112: a pump torn down while parked for its slot leaves without a transfer.
-        if ticket == nil, isClosed || isReadInterrupted {
-            releaseConnClaimIfCurrent(generation: generation)
-            return
+        // Also never breach an explicit `hostLimit` (e.g. `maxConcurrentSourceRequests == 1`):
+        // if `.learnedOnly` returned nil on a keyed origin, end this generation cleanly so the
+        // read loop backs off and retries instead of opening a second concurrent socket.
+        if ticket == nil {
+            if isClosed || isReadInterrupted {
+                releaseConnClaimIfCurrent(generation: generation)
+                return
+            }
+            if OriginRequestBudget.originKey(for: requestURLForBudget) != nil {
+                winCond.lock()
+                let claim = generation == connGeneration ? connClaim : nil
+                if generation == connGeneration {
+                    connClaim = nil
+                    connEnded = true
+                    activeTransfer = nil
+                    winCond.broadcast()
+                }
+                winCond.unlock()
+                if let claim { sourceByteStore?.release(claim) }
+                EngineLog.emit(
+                    "[AVIOReader] \(label) gen=\(generation) refused to overcommit explicit host slot limit at offset \(target)",
+                    category: .demux)
+                return
+            }
         }
 
         let transfer: any PersistentTransfer
@@ -5694,6 +5869,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 return true
             case .honoured(let released):
                 rangeProbe = nil
+                rangeHonestyVerified = true
                 incoming = released
             case .fabricated(let received):
                 rangeProbe = nil
@@ -5785,12 +5961,30 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // #281 retest: retain the head of the file for the open phase, as it arrives. It cannot be
         // copied later out of the window, because `trimWindowLocked` drops it as the parse reads
         // forward, which is why the seek-time park misses on every layout whose parse reads more
-        // than `winLookback` before its first excursion. Contiguity is checked rather than assumed:
-        // only the connection anchored at zero, and only while it is still the tail of what is held.
+        // than `winLookback` before its first excursion. Allow contiguous extension even after a
+        // mid-open reconnect (e.g. returning from an EOF Tags/Cues read at ~293 KB) so `headSpan`
+        // keeps growing up to `headSpanMaxBytes` instead of staying truncated at the excursion point.
         var seekHeadCandidate: (head: Data, total: Int64)?
-        if openPhaseActive, winStart == 0, base == headSpan.count,
-           headSpan.count < Self.headSpanMaxBytes {
-            headSpan.append(data.prefix(Self.headSpanMaxBytes - headSpan.count))
+        if openPhaseActive, headSpan.count < Self.headSpanMaxBytes {
+            let headEnd = Int64(headSpan.count)
+            if dataOffset <= headEnd, dataOffset + Int64(data.count) > headEnd {
+                let skip = Int(headEnd - dataOffset)
+                let take = min(Self.headSpanMaxBytes - headSpan.count, data.count - skip)
+                if take > 0 {
+                    let startIdx = data.index(data.startIndex, offsetBy: skip)
+                    headSpan.append(data[startIdx..<data.index(startIdx, offsetBy: take)])
+                }
+            }
+        }
+        var noteSlowThrottle = false
+        if heldConnectionEnabled, !isLive, storeOffset == nil, !connSlowDeliveryNoted,
+           genDeliveredBytes >= Self.slowDeliveryMinBytes {
+            let elapsed = Double(deliveryNow.uptimeNanoseconds - connStartedAt.uptimeNanoseconds) / 1_000_000_000
+            if elapsed >= Self.slowDeliveryMinSeconds,
+               Double(genDeliveredBytes) / elapsed < Self.slowDeliveryThrottleFloorBytesPerSecond {
+                connSlowDeliveryNoted = true
+                noteSlowThrottle = true
+            }
         }
         if openPhaseActive, !isLive, fileSize > 0, !seekHeadTailCheckDone, !tailPrefetchFromPrewarm,
            headSpan.count >= Self.seekHeadScanThresholdBytes {
@@ -5798,9 +5992,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             seekHeadCandidate = (Data(headSpan.prefix(Self.seekHeadScanBytes)), fileSize)
         }
         if storeOffset == nil { addBytesFetched(count) } else { storeFedBytes += Int64(count) }
-        // #220: the requested range has been delivered in full. That ends the connection on
-        // purpose; the read loop re-requests at the frontier once the consumer has drawn down.
+        // #220: the requested range has been delivered in full (or an open-ended VOD connection
+        // delivered all bytes through `fileSize`). That ends the connection on plan; the read loop
+        // re-requests at the frontier once the consumer has drawn down (or handles seeks cleanly
+        // without charging the unplanned-drop backoff ladder).
         var overDeliveredTransfer: (any PersistentTransfer)?
+        let reachedEOF = !isLive && fileSize > 0 && winStart + Int64(window.count) >= fileSize
         if let end = connRangeEnd, winStart + Int64(window.count) > end {
             connEndedAtRangeEnd = true
             connEnded = true
@@ -5808,6 +6005,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 overDeliveredTransfer = activeTransfer
                 activeTransfer = nil
             }
+        } else if reachedEOF {
+            connEndedAtRangeEnd = true
+            connEnded = true
         }
         winCond.broadcast()
         // #310: past high water the connection is ENDED, not suspended. suspend() is
@@ -5843,6 +6043,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         if connEnded { connClaim = nil }
         let takesMore = !connEnded
         winCond.unlock()
+        if noteSlowThrottle, originRequiresSerialRequests {
+            OriginRequestBudget.shared.noteThrottle(for: requestURL())
+        }
         if let store = sourceByteStore {
             if let writeClaim, !data.isEmpty,
                data.withUnsafeBytes({ store.write($0, at: dataOffset, claim: writeClaim) }) == .stop {
@@ -6167,6 +6370,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             connURLFailureCode = SourceNetworkDiagnostics.urlErrorCode(error)
             recordTransportFailure(error)
             if error == nil, !connEnded { connCompletedBySource = true }
+            if error == nil, !isLive, fileSize > 0, winStart + Int64(window.count) >= fileSize {
+                connEndedAtRangeEnd = true
+            }
             connEnded = true
             // #220: the refill below keys off there being no live connection, so the finished
             // task must not stay installed.
@@ -6436,9 +6642,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         let scope = SourceSizeProbeScope(timeout: min(sourceOpenPolicy.sizeProbeTimeout, chunkRequestTimeout))
         let serial = OriginRequestBudget.shared.requiresSerialRequests(url)
-        let forms: [(method: String, range: String?)] = [
-            ("GET", "bytes=0-"), ("HEAD", nil), ("GET", "bytes=0-1")
-        ]
+        // On held serial origins (e.g. AList `/p/quark`), `HEAD` still triggers upstream download-link
+        // generation without returning a body, so omit it from the fallback probe ladder.
+        let forms: [(method: String, range: String?)] = (heldConnectionEnabled && serial)
+            ? [("GET", "bytes=0-"), ("GET", "bytes=0-1")]
+            : [("GET", "bytes=0-"), ("HEAD", nil), ("GET", "bytes=0-1")]
         EngineLog.emit("[SourceOpen] reader=\(openDiagnosticID) phase=size-probes mode=\(serial ? "serial" : "staggered") budget=\(sourceOpenPolicy.sizeProbeTimeout)s", category: .demux)
 
         if serial {
@@ -6867,13 +7075,17 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         guard let probeControl else {
             let ticket = OriginRequestBudget.shared.acquire(
                 for: url, label: label, timeout: timeout,
-                allowOvercommit: !requireGranted,
+                overcommit: requireGranted ? .never : .learnedOnly,
+                paceSerialBurst: !isLive,
                 shouldAbort: { [weak self] in
                     (self?.isClosed ?? true) || (self?.isReadInterrupted ?? false) || (shouldAbort?() ?? false)
                 })
             if isClosed || isReadInterrupted || (shouldAbort?() ?? false) || (requireGranted && ticket?.granted != true) {
                 OriginRequestBudget.shared.release(ticket)
                 throw CancellationError()
+            }
+            if ticket == nil, OriginRequestBudget.originKey(for: url) != nil {
+                throw AVIOReaderError.requestTimeout
             }
             return ticket
         }
@@ -6885,7 +7097,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // origin, which is the ordinary shape when a host probes several items off one server.
         let slotWait = probeControl.remainingTime.map { min(timeout, $0) } ?? timeout
         guard let ticket = OriginRequestBudget.shared.acquire(
-            for: url, label: label, timeout: slotWait) else {
+            for: url, label: label, timeout: slotWait, overcommit: .learnedOnly) else {
             probeControl.stop(ProbeError.sourceBusy)
             throw ProbeError.sourceBusy
         }
