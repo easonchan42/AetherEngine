@@ -402,6 +402,7 @@ final class OriginRequestBudget: @unchecked Sendable {
                 merged.lastPacerArmAt = merged.lastPacerArmAt.map { max($0, theirArm) } ?? theirArm
             }
             merged.pacerArmEpoch = max(merged.pacerArmEpoch, joining.pacerArmEpoch)
+                + (joining.quietUntil != nil ? 1 : 0)
             if !joining.recentSerialGrants.isEmpty {
                 merged.recentSerialGrants.append(contentsOf: joining.recentSerialGrants)
                 merged.recentSerialGrants.sort()

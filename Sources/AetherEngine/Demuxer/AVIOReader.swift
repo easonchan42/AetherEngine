@@ -5297,6 +5297,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         connWaitsForPlayback = false
         storeOnlyGaveUp = false
         let maxAheadOfPlayback = storeOnly && storeWaitsBounded ? SourceByteStore.openWaitAheadBytes : nil
+        let feedOffset: Int64
         if storeOnly {
             let store = sourceByteStore!
             let known = fileSize > 0 && target < fileSize && !rangeAnswersFabricated
@@ -5327,6 +5328,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             } else {
                 storeOnlyGivesUp = true
             }
+            feedOffset = target
         } else if let store = sourceByteStore, !isLive, fileSize <= 0, !rangeAnswersFabricated {
             // The open's first request: the length comes with its answer, so nothing can be read from
             // the store yet, but its bytes are claimed (a second reader follows them) and written.
@@ -5336,6 +5338,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 preempt: { [weak self] in
                     self?.endConnectionForStore(generation: gen, reason: "a higher-priority reader took the range over")
                 })
+            feedOffset = target
         } else if let store = sourceByteStore, !isLive, fileSize > 0, target < fileSize, !rangeAnswersFabricated {
             let gen = generation
             let storePlanStart = max(target, storeWriteFloor)
@@ -5351,13 +5354,23 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 // The pump never waits on another connection: its feed ends at the first byte the
                 // store does not hold, and it fetches (and takes over) from there.
                 feedFollowsClaims = storePriority == .side
-                offset = target
+                if storePlanStart > target {
+                    if window.isEmpty { winStart = storePlanStart }
+                    offset = storePlanStart
+                    feedOffset = storePlanStart
+                } else {
+                    offset = target
+                    feedOffset = target
+                }
                 rangeProbe = nil
             case .fetch(let claim)?:
                 connClaim = claim
+                feedOffset = target
             case nil:
-                break
+                feedOffset = target
             }
+        } else {
+            feedOffset = target
         }
         let feeding = connFromStore
         connRequestedOffset = offset
@@ -5469,7 +5482,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
 
         if feeding, let store = sourceByteStore {
-            let transfer = StoreFeedTransfer(reader: self, store: store, generation: generation, offset: target,
+            let transfer = StoreFeedTransfer(reader: self, store: store, generation: generation, offset: feedOffset,
                                              label: label, followsClaims: feedFollowsClaims,
                                              waitsForPlayback: storeOnly,
                                              maxAheadOfPlayback: maxAheadOfPlayback)
@@ -5482,7 +5495,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             winCond.unlock()
             if skippedConnStarts != nil {
                 EngineLog.emit(
-                    "[AVIOReader] \(label) store feed gen=\(generation) offset=\(target)"
+                    "[AVIOReader] \(label) store feed gen=\(generation) offset=\(feedOffset)"
                     + (feedFollowsClaims ? " (resident or following another reader)" : " (resident)")
                     + " reader=\(openDiagnosticID)",
                     category: .demux)
@@ -5986,7 +5999,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         window.append(data)
         if storeOffset == nil {
             throughput.record(bytes: data.count, at: deliveryNow.uptimeNanoseconds,
-                              windowBytes: window.count, highWater: winHighWater,
+                              windowBytes: windowAheadLocked(), highWater: winHighWater,
                               flowControlled: connEndedByBackpressure || connEnded)
         }
         // #281 retest: retain the head of the file for the open phase, as it arrives. It cannot be
@@ -6097,7 +6110,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 let chunkEnd = dataOffset + Int64(data.count)
                 if chunkEnd > writeFloor {
                     let skip = max(0, Int(writeFloor - dataOffset))
-                    let slice = skip == 0 ? data : data.subdata(in: skip..<data.count)
+                    let slice: Data
+                    if skip == 0 {
+                        slice = data
+                    } else {
+                        let startIdx = data.index(data.startIndex, offsetBy: skip)
+                        slice = data[startIdx..<data.endIndex]
+                    }
                     let writeOffset = dataOffset + Int64(skip)
                     if slice.withUnsafeBytes({ store.write($0, at: writeOffset, claim: writeClaim) }) == .stop {
                         endConnectionForStore(generation: generation,
@@ -6286,9 +6305,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             adoptedWarmSize = nil
         }
         // Latch the server's advertised 206 Content-Range end (e.g. server-capped 206 chunk origins)
-        // so a clean end at `servedEnd` is recognized as a planned range end rather than a mid-stream drop.
+        // only when the response starts where asked and reaches at least the current window frontier,
+        // so misplaced-start responses are rejected normally and never misclassified as planned ends.
         if generation == connGeneration, !isLive, status == 206, !rangeIgnoredAtOpen,
-           let servedEnd = Self.contentRangeSpan(http)?.end, servedEnd >= requestedOffset {
+           Self.misplacedRangeStart(http, requestedOffset: requestedOffset) == nil,
+           let servedEnd = Self.contentRangeSpan(http)?.end,
+           servedEnd >= requestedOffset,
+           servedEnd >= winStart + Int64(window.count) {
             connRangeEnd = connRangeEnd.map { min($0, servedEnd) } ?? servedEnd
         }
         if generation == connGeneration, isOK, openContentType == nil {
@@ -6436,7 +6459,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             if error == nil, !isLive {
                 let frontier = winStart + Int64(window.count)
                 if (fileSize > 0 && frontier >= fileSize)
-                    || (connRangeEnd != nil && frontier > connRangeEnd!) {
+                    || (connFirstDataSeen && connRangeEnd != nil && frontier > connRangeEnd!) {
                     connEndedAtRangeEnd = true
                 }
             }

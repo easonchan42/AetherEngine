@@ -1,6 +1,8 @@
 import Foundation
 import Testing
 import AetherLibavcodec
+import AetherLibavformat
+import AetherLibavutil
 @testable import AetherEngine
 
 @Suite("Quark / Serial Held-Origin Hardening", .serialized, .offCooperativePool)
@@ -695,6 +697,36 @@ struct QuarkHardeningTests {
         #expect(postOpenBoundaryZeroExtra,
                 "Post-open forward seeks at 32 MiB / 40 MiB+16 KiB must absorb -1B/-16KiB/-128KiB probes with 0 extra GETs: \(origin.requests.map { $0.rawHeader ?? "nil" })")
         #expect(OriginRequestBudget.shared.snapshot(for: url)?.peakInflight == 1)
+
+        // Partial residency at `[blockFloor, seekOffset)` with `seekOffset - blockFloor < 128 KiB`:
+        // pre-seed `[44 MiB, 44 MiB + 32 KiB)` in `store` and seek to `44 MiB + 48 KiB`.
+        // `storePlanStart == 44 MiB > start == 44 MiB - 80 KiB` returns `.feed` from `store` and
+        // MUST advance `winStart`/`offset`/`feedOffset` cleanly without livelocking.
+        let partialBlockFloor: Int64 = 44 * 1024 * 1024
+        var seed = Data(count: 32 * 1024)
+        for i in 0..<seed.count {
+            seed[i] = ThrottledOriginServer.patternByte(at: partialBlockFloor + Int64(i))
+        }
+        seed.withUnsafeBytes { _ = store.write($0, at: partialBlockFloor, claim: nil) }
+        let partialSeekTarget = partialBlockFloor + 48 * 1024
+        let partialBytesOK: Bool = await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 16 * 1024)
+                defer { buf.deallocate() }
+                _ = reader.seek(offset: partialSeekTarget, whence: SEEK_SET)
+                let n = reader.read(into: buf, size: 16 * 1024)
+                guard n == 16 * 1024 else { continuation.resume(returning: false); return }
+                for i in 0..<Int(n) {
+                    if buf[i] != ThrottledOriginServer.patternByte(at: partialSeekTarget + Int64(i)) {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                }
+                continuation.resume(returning: true)
+            }
+        }
+        #expect(partialBytesOK,
+                "Partial SourceByteStore residency at [blockFloor, seekTarget) must serve without .feed livelock")
     }
 
     @Test("serial held origin without SourceByteStore retains recent small seek windows in recentSeekSpans",
@@ -1018,15 +1050,17 @@ struct QuarkHardeningTests {
         #expect(OriginRequestBudget.shared.snapshot(for: url)?.peakInflight == 1)
         OriginRequestBudget.shared.release(heldTicket)
 
-        // 4. `DolbyVisionRecordAudit.rpuProfile(peeking:)` + `Demuxer.endInputByteBudget()` on a real
-        //    HEVC MP4 fixture over loopback HTTP: zero extra GETs, peakInflight == 1, and even when
-        //    byteBudget exhausts during peek, `endInputByteBudget()` clears `pb->error`/`eof_reached`
-        //    so `demuxer.readPacket()` still delivers the first packet cleanly.
-        let mp4 = try ProbeTestFixtures.hdr10Plus()
-        let mp4OriginMaybe = RangeRecordingOrigin(totalSize: Int64(mp4.count), rawBody: mp4) { _, _ in .fast }
+        // 4. `DolbyVisionRecordAudit.rpuProfile(peeking:)` + `Demuxer.endInputByteBudget()` on a >300 KiB
+        //    multi-frame HEVC MP4 over loopback HTTP: byteBudget=1 genuinely exhausts `AVIOReader`'s read
+        //    byte budget past FFmpeg's AVIO buffer, `endInputByteBudget()` clears `pb->error`/`eof_reached`,
+        //    zero extra HTTP GETs occur, peakInflight == 1, and `demuxer.readPacket()` reads all packets
+        //    past the peeked prefix cleanly from `pb`.
+        let largeMP4 = try Self.makeLargeMultiFrameHEVCMP4(minBytes: 320 * 1024)
+        #expect(largeMP4.count >= 320 * 1024)
+        let mp4OriginMaybe = RangeRecordingOrigin(totalSize: Int64(largeMP4.count), rawBody: largeMP4) { _, _ in .fast }
         let mp4Origin = try #require(mp4OriginMaybe)
         defer { mp4Origin.stop() }
-        let mp4URL = URL(string: "http://127.0.0.1:\(mp4Origin.port)/hevc-peek.mp4")!
+        let mp4URL = URL(string: "http://127.0.0.1:\(mp4Origin.port)/hevc-peek-large.mp4")!
         OriginRequestBudget.shared.setHostLimit(1, for: mp4URL)
         defer { OriginRequestBudget.shared.setHostLimit(nil, for: mp4URL) }
 
@@ -1036,14 +1070,103 @@ struct QuarkHardeningTests {
         let reqBeforePeek = mp4Origin.requests.count
         let videoIdx = demuxer.videoStreamIndex
         #expect(videoIdx >= 0)
+
+        // First prove that `byteBudget: 1` genuinely trips `inputByteBudgetExhausted` past FFmpeg's
+        // buffered open prefix, and `endInputByteBudget()` clears latched `pb->error`/`eof_reached`.
+        var peekedCount = 0
+        demuxer.beginInputByteBudget(1)
+        try? demuxer.peekPackets(maxPackets: 256) { _ in
+            peekedCount += 1
+            return false
+        }
+        let exhaustedDuringPeek = demuxer.inputByteBudgetExhausted
+        demuxer.endInputByteBudget()
+        #expect(exhaustedDuringPeek,
+                "Large >320 KiB MP4 must genuinely trip inputByteBudgetExhausted during byteBudget=1 peek")
+        #expect(peekedCount < 100, "Byte budget must stop peek well before reading all frames (peeked \(peekedCount))")
+
+        // Also run `DolbyVisionRecordAudit.rpuProfile(peeking:)` with byteBudget=1 on the open demuxer.
         _ = DolbyVisionRecordAudit.rpuProfile(
-            peeking: demuxer, videoStreamIndex: videoIdx, packetBudget: 8, byteBudget: 1)
+            peeking: demuxer, videoStreamIndex: videoIdx, packetBudget: 256, byteBudget: 1)
         #expect(mp4Origin.requests.count == reqBeforePeek,
                 "rpuProfile(peeking:) must open zero extra HTTP GETs")
         #expect(mp4Origin.peakInflight == 1)
-        var firstPkt: UnsafeMutablePointer<AVPacket>? = try demuxer.readPacket()
-        #expect(firstPkt != nil, "Demuxer must remain readable after rpuProfile(peeking:) exhausts byteBudget")
-        if firstPkt != nil { av_packet_free(&firstPkt) }
+
+        // Read past ALL peeked packets directly from `pb` to prove `endInputByteBudget()` cleared
+        // `pb->error` / `pb->eof_reached`.
+        var totalPacketsRead = 0
+        while let pkt = try demuxer.readPacket() {
+            var owned: UnsafeMutablePointer<AVPacket>? = pkt
+            totalPacketsRead += 1
+            av_packet_free(&owned)
+        }
+        #expect(totalPacketsRead > peekedCount + 20,
+                "Demuxer must read well past peeked packets (\(peekedCount)) after endInputByteBudget(), got \(totalPacketsRead)")
+    }
+
+    /// Remuxes `ProbeTestFixtures.hdr10Plus()` into a valid >`minBytes` multi-frame HEVC MP4 so
+    /// FFmpeg cannot satisfy a packet walk from its initial open AVIO buffer alone.
+    private static func makeLargeMultiFrameHEVCMP4(minBytes: Int) throws -> Data {
+        let src = Demuxer()
+        defer { src.close() }
+        try src.open(reader: DataIOReader(data: try ProbeTestFixtures.hdr10Plus()), formatHint: "mp4")
+        let srcStream = try #require(src.stream(at: src.videoStreamIndex))
+        var template: UnsafeMutablePointer<AVPacket>? = try src.readPacket()
+        defer { if template != nil { av_packet_free(&template) } }
+        let basePkt = try #require(template)
+
+        // Pad each synthetic packet payload to ~4 KiB (preserving valid NAL prefix) so 100 frames
+        // exceed 400 KiB (> 256 KiB AVIO read buffer) while staying fast to mux in memory.
+        let frameSize = max(Int(basePkt.pointee.size), 4096)
+        let frameCount = max(100, (minBytes / frameSize) + 20)
+
+        var output: UnsafeMutablePointer<AVFormatContext>?
+        try #require(avformat_alloc_output_context2(&output, nil, "mp4", nil) >= 0)
+        let ctx = try #require(output)
+        defer { avformat_free_context(ctx) }
+
+        var io: UnsafeMutablePointer<AVIOContext>?
+        try #require(avio_open_dyn_buf(&io) >= 0)
+        let buffer = try #require(io)
+        ctx.pointee.pb = buffer
+        var bytes: UnsafeMutablePointer<UInt8>?
+        var closed = false
+        defer {
+            if !closed { _ = avio_close_dyn_buf(buffer, &bytes) }
+            av_free(bytes)
+        }
+
+        let dstStream = try #require(avformat_new_stream(ctx, nil))
+        try #require(avcodec_parameters_copy(dstStream.pointee.codecpar, srcStream.pointee.codecpar) >= 0)
+        dstStream.pointee.time_base = AVRational(num: 1, den: 24)
+        try #require(avformat_write_header(ctx, nil) >= 0)
+
+        var payload = [UInt8](repeating: 0, count: frameSize)
+        if let baseData = basePkt.pointee.data, basePkt.pointee.size > 0 {
+            memcpy(&payload, baseData, Int(basePkt.pointee.size))
+        }
+        let step = av_rescale_q(1, AVRational(num: 1, den: 24), dstStream.pointee.time_base)
+        for i in 0..<frameCount {
+            var pkt: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
+            defer { av_packet_free(&pkt) }
+            let p = try #require(pkt)
+            try #require(av_new_packet(p, Int32(payload.count)) >= 0)
+            payload.withUnsafeBytes { raw in
+                _ = memcpy(p.pointee.data, raw.baseAddress, payload.count)
+            }
+            p.pointee.stream_index = 0
+            p.pointee.pts = Int64(i) * step
+            p.pointee.dts = Int64(i) * step
+            p.pointee.duration = step
+            p.pointee.flags = i == 0 ? AV_PKT_FLAG_KEY : 0
+            try #require(av_interleaved_write_frame(ctx, p) >= 0)
+        }
+        try #require(av_write_trailer(ctx) >= 0)
+        let count = avio_close_dyn_buf(buffer, &bytes)
+        closed = true
+        ctx.pointee.pb = nil
+        try #require(count > 0)
+        return Data(bytes: try #require(bytes), count: Int(count))
     }
 
     @Test("OriginRequestBudget throttle & VOD burst pacer arm without HTTP 429/503, never self-rearm, and block refunds across noteThrottle")
