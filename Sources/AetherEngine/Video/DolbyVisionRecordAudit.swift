@@ -460,8 +460,8 @@ public enum DolbyVisionRecordAudit {
     /// walks packets only when the record is contradicted. nil means the record stands.
     ///
     /// For a caller that has no probe of its own, which is the CLI harness. A session gates on the record
-    /// its own probe already read and calls `rpuProfileOfSource` directly, so it does not open the source
-    /// a second time for a source there is nothing to audit.
+    /// its own probe already read and peeks the already-open probe via `rpuProfile(peeking:videoStreamIndex:)`,
+    /// so it never opens the source a second time.
     public static func rpuCorrection(url: URL, extraHeaders: [String: String] = [:]) -> Int? {
         let demuxer = Demuxer()
         do {

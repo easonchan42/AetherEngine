@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import AetherLibavcodec
 @testable import AetherEngine
 
 @Suite("Quark / Serial Held-Origin Hardening", .serialized, .offCooperativePool)
@@ -10,6 +11,10 @@ struct QuarkHardeningTests {
         case fast
         /// Deliver `burstBytes` immediately, then drip `dripBytes` every `everyUs` microseconds.
         case burstThenDrip(burstBytes: Int, dripBytes: Int, everyUs: useconds_t)
+        /// Deliver `bytes` immediately, then park until the client closes the TCP connection.
+        case deliverThenWaitForClose(bytes: Int)
+        /// Cap the 206 Content-Range / Content-Length response cleanly at `maxBytes`.
+        case serverCapped206(maxBytes: Int)
         /// Deliver `afterBytes` of a 206 body and abruptly close the TCP connection mid-stream.
         case dropMidStream(afterBytes: Int)
         /// Respond 200 without Content-Length (forces open-time size-probe fallback).
@@ -29,7 +34,8 @@ struct QuarkHardeningTests {
         private let totalSize: Int64
         private let patternedBody: Bool
         private let prefixOverride: Data?
-        private let modeFor: @Sendable (_ start: Int64, _ attempt: Int) -> Mode
+        private let rawBody: Data?
+        private let modeFor: @Sendable (_ start: Int64, _ end: Int64?, _ attempt: Int) -> Mode
         private let lock = NSLock()
         private var _stopped = false
         private var _fds: [Int32] = []
@@ -40,14 +46,32 @@ struct QuarkHardeningTests {
         init?(totalSize: Int64,
               patternedBody: Bool = false,
               prefixOverride: Data? = nil,
+              rawBody: Data? = nil,
               modeFor: @escaping @Sendable (_ start: Int64, _ attempt: Int) -> Mode) {
             guard let listener = LoopbackListener() else { return nil }
             self.listener = listener
             self.port = listener.port
-            self.totalSize = totalSize
+            self.totalSize = rawBody.map { Int64($0.count) } ?? totalSize
             self.patternedBody = patternedBody
             self.prefixOverride = prefixOverride
-            self.modeFor = modeFor
+            self.rawBody = rawBody
+            self.modeFor = { start, _, attempt in modeFor(start, attempt) }
+            listener.start { [self] fd in admit(fd) }
+        }
+
+        init?(totalSize: Int64,
+              patternedBody: Bool = false,
+              prefixOverride: Data? = nil,
+              rawBody: Data? = nil,
+              modeForRange: @escaping @Sendable (_ start: Int64, _ end: Int64?, _ attempt: Int) -> Mode) {
+            guard let listener = LoopbackListener() else { return nil }
+            self.listener = listener
+            self.port = listener.port
+            self.totalSize = rawBody.map { Int64($0.count) } ?? totalSize
+            self.patternedBody = patternedBody
+            self.prefixOverride = prefixOverride
+            self.rawBody = rawBody
+            self.modeFor = modeForRange
             listener.start { [self] fd in admit(fd) }
         }
 
@@ -140,11 +164,14 @@ struct QuarkHardeningTests {
                 lock.unlock()
             }
 
-            let mode = modeFor(start, attempt)
+            let mode = modeFor(start, parsedEnd, attempt)
             if case .status200NoLength = mode {
                 let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
                 _ = writeAll(fd, Array(header.utf8))
                 return false
+            }
+            if case .serverCapped206(let maxBytes) = mode, maxBytes > 0 {
+                last = min(last, start + Int64(maxBytes) - 1)
             }
             let length = max(0, last - start + 1)
             let header = "HTTP/1.1 206 Partial Content\r\n"
@@ -156,6 +183,11 @@ struct QuarkHardeningTests {
             if method == "HEAD" { return true }
 
             let fillSlice: (Int64, Int) -> [UInt8] = { offset, count in
+                if let rawBody = self.rawBody {
+                    let lo = Int(min(offset, Int64(rawBody.count)))
+                    let hi = min(rawBody.count, lo + count)
+                    return Array(rawBody[lo..<hi])
+                }
                 if !self.patternedBody, self.prefixOverride == nil {
                     return [UInt8](repeating: 0x5A, count: count)
                 }
@@ -175,13 +207,33 @@ struct QuarkHardeningTests {
             var sent: Int64 = 0
             let chunkCap = 256 * 1024
             switch mode {
-            case .fast:
+            case .fast, .serverCapped206:
                 while sent < length {
                     if stopped { return false }
                     let n = Int(min(Int64(chunkCap), length - sent))
                     guard writeAll(fd, fillSlice(start + sent, n)) else { return false }
                     sent += Int64(n)
                 }
+            case .deliverThenWaitForClose(let bytes):
+                let target = min(Int64(bytes), length)
+                while sent < target {
+                    if stopped { return false }
+                    let n = Int(min(Int64(chunkCap), target - sent))
+                    guard writeAll(fd, fillSlice(start + sent, n)) else { return false }
+                    sent += Int64(n)
+                }
+                // Wait until the client closes or cancels this connection.
+                var drain = [UInt8](repeating: 0, count: 64)
+                while !stopped {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let ready = poll(&pfd, 1, 20)
+                    if ready > 0 {
+                        if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 { return false }
+                        let r = recv(fd, &drain, drain.count, MSG_PEEK)
+                        if r <= 0 { return false }
+                    }
+                }
+                return false
             case .burstThenDrip(let burstBytes, let dripBytes, let everyUs):
                 let burstTarget = min(Int64(burstBytes), length)
                 while sent < burstTarget {
@@ -199,8 +251,18 @@ struct QuarkHardeningTests {
                     sent += Int64(n)
                     writes += 1
                     let due = startNs + writes * UInt64(everyUs) * 1000
-                    let now = DispatchTime.now().uptimeNanoseconds
-                    if due > now { usleep(useconds_t((due - now) / 1000)) }
+                    while !stopped {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        if now >= due { break }
+                        let waitMs = Int32(min(50, max(1, (due - now) / 1_000_000)))
+                        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                        let ready = poll(&pfd, 1, waitMs)
+                        if ready > 0 {
+                            if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 { return false }
+                            var probeByte: UInt8 = 0
+                            if recv(fd, &probeByte, 1, MSG_PEEK) <= 0 { return false }
+                        }
+                    }
                 }
             case .dropMidStream(let afterBytes):
                 let target = min(Int64(afterBytes), length)
@@ -574,11 +636,26 @@ struct QuarkHardeningTests {
         reader.playIntentProvider = { true }
         try reader.open()
 
-        let (reqAfterMidSeek, reqAfterBackProbes, allBytesMatched) = await withCheckedContinuation {
-            (continuation: CheckedContinuation<(Int, Int, Bool), Never>) in
+        let (reqAfterMidSeek, reqAfterBackProbes, postOpenBoundaryZeroExtra, allBytesMatched) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(Int, Int, Bool, Bool), Never>) in
             Thread.detachNewThread {
                 let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
                 defer { buf.deallocate() }
+                func verifyBackwardProbes(anchor: Int64, deltas: [Int64]) -> Bool {
+                    for delta in deltas {
+                        let pos = anchor - delta
+                        _ = reader.seek(offset: pos, whence: SEEK_SET)
+                        let want = min(4096, Int(delta))
+                        let n = reader.read(into: buf, size: Int32(want))
+                        if n != want { return false }
+                        for i in 0..<Int(n) {
+                            if buf[i] != ThrottledOriginServer.patternByte(at: pos + Int64(i)) {
+                                return false
+                            }
+                        }
+                    }
+                    return true
+                }
                 // Open header read at byte 0.
                 _ = reader.read(into: buf, size: 64 * 1024)
                 // Jump mid-file (simulating RMVB INDX / container seek) — 1 cushioned GET.
@@ -589,38 +666,124 @@ struct QuarkHardeningTests {
                 let afterMid = origin.requests.count
 
                 // Rapid backward probes: -1 B, -16 KiB, -128 KiB, -256 KiB, -512 KiB.
-                for delta: Int64 in [1, 16 * 1024, 128 * 1024, 256 * 1024, 512 * 1024] {
-                    let pos = anchor - delta
-                    _ = reader.seek(offset: pos, whence: SEEK_SET)
-                    let want = min(4096, Int(delta))
-                    let n = reader.read(into: buf, size: Int32(want))
-                    if n != want { ok = false; break }
-                    for i in 0..<Int(n) {
-                        if buf[i] != ThrottledOriginServer.patternByte(at: pos + Int64(i)) {
-                            ok = false
-                            break
-                        }
-                    }
+                if ok {
+                    ok = verifyBackwardProbes(anchor: anchor, deltas: [1, 16 * 1024, 128 * 1024, 256 * 1024, 512 * 1024])
                 }
                 let afterProbes = origin.requests.count
-                continuation.resume(returning: (afterMid, afterProbes, ok))
+
+                // Post-open forward seeks near 4 MiB SourceByteStore boundaries (`32 MiB` and
+                // `40 MiB + 16 KiB`) must still absorb -1B/-16KiB/-128KiB micro-backward probes
+                // with 0 extra GETs.
+                reader.markOpenPhaseFinished()
+                var boundaryZeroExtra = true
+                for boundaryAnchor: Int64 in [32 * 1024 * 1024, 40 * 1024 * 1024 + 16 * 1024] {
+                    _ = reader.seek(offset: boundaryAnchor, whence: SEEK_SET)
+                    if reader.read(into: buf, size: 16 * 1024) != 16 * 1024 { ok = false }
+                    let reqAtAnchor = origin.requests.count
+                    if !verifyBackwardProbes(anchor: boundaryAnchor, deltas: [1, 16 * 1024, 128 * 1024]) {
+                        ok = false
+                    }
+                    if origin.requests.count != reqAtAnchor { boundaryZeroExtra = false }
+                }
+                continuation.resume(returning: (afterMid, afterProbes, boundaryZeroExtra, ok))
             }
         }
         #expect(allBytesMatched, "Backward micro-seek reads must return exact pattern bytes")
         #expect(reqAfterMidSeek == 2, "Expected 1 open GET + 1 cushioned mid-file GET, got \(origin.requests.map { $0.rawHeader ?? "nil" })")
         #expect(reqAfterBackProbes == reqAfterMidSeek,
                 "1B/16KiB/128KiB/256KiB/512KiB backward probes must cost 0 extra GETs, got \(origin.requests.map { $0.rawHeader ?? "nil" })")
+        #expect(postOpenBoundaryZeroExtra,
+                "Post-open forward seeks at 32 MiB / 40 MiB+16 KiB must absorb -1B/-16KiB/-128KiB probes with 0 extra GETs: \(origin.requests.map { $0.rawHeader ?? "nil" })")
         #expect(OriginRequestBudget.shared.snapshot(for: url)?.peakInflight == 1)
     }
 
-    @Test("293 KB head-excursion MKV coalesces SeekHead Tags+Cues into 1 EOF GET, grows headSpan, and skips AE#958 4 KiB rewind",
+    @Test("serial held origin without SourceByteStore retains recent small seek windows in recentSeekSpans",
+          .timeLimit(.minutes(2)))
+    func recentSeekSpansRetainsSmallUnalignedSeekWindowsWithoutStore() async throws {
+        // Cap each response to 1 MiB (<= 2 MiB recentSeekSpanMaxBytes) so discarded seek windows
+        // qualify for `recentSeekSpans` retention deterministically.
+        let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize, patternedBody: true) { _, _ in
+            .serverCapped206(maxBytes: 1024 * 1024)
+        }
+        let origin = try #require(originMaybe)
+        defer { origin.stop() }
+
+        let url = URL(string: "http://127.0.0.1:\(origin.port)/recent-seek-span.rmvb")!
+        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+
+        let reader = AVIOReader(
+            url: url,
+            label: "recent-seek-span",
+            connStallTimeout: 2.0,
+            heldConnection: true,
+            backoffScale: 0.02)
+        defer { reader.markClosed(); reader.close() }
+        reader.playIntentProvider = { true }
+        try reader.open()
+        // Wait for the 1 MiB server-capped open connection to finish before seeking so loopback
+        // socket teardown never overlaps the next request.
+        try await waitFor { !reader.hasLiveConnectionForTesting }
+
+        let (reqBeforeReturn, reqAfterReturn, bytesMatch) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(Int, Int, Bool), Never>) in
+            Thread.detachNewThread {
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 32 * 1024)
+                defer { buf.deallocate() }
+                _ = reader.read(into: buf, size: 16 * 1024)
+                reader.markOpenPhaseFinished()
+
+                // Seek to anchor A (unaligned, non-EOF, < 2 MiB window), wait for 1 MiB response to finish,
+                // then jump to anchor B (spilling A into `recentSeekSpans`).
+                let anchorA: Int64 = 18 * 1024 * 1024 + 300 * 1024
+                let anchorB: Int64 = 38 * 1024 * 1024 + 300 * 1024
+                _ = reader.seek(offset: anchorA, whence: SEEK_SET)
+                _ = reader.read(into: buf, size: 16 * 1024)
+                let deadlineA = Date().addingTimeInterval(2.0)
+                while reader.hasLiveConnectionForTesting && Date() < deadlineA { usleep(2_000) }
+                _ = reader.seek(offset: anchorB, whence: SEEK_SET)
+                _ = reader.read(into: buf, size: 16 * 1024)
+                let deadlineB = Date().addingTimeInterval(2.0)
+                while reader.hasLiveConnectionForTesting && Date() < deadlineB { usleep(2_000) }
+                let beforeReturn = origin.requests.count
+
+                // Jump back to anchor A: MUST hit `recentSeekSpans` with 0 extra GETs!
+                _ = reader.seek(offset: anchorA, whence: SEEK_SET)
+                let n = reader.read(into: buf, size: 16 * 1024)
+                var ok = n == 16 * 1024
+                if ok {
+                    for i in 0..<Int(n) {
+                        if buf[i] != ThrottledOriginServer.patternByte(at: anchorA + Int64(i)) {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                let afterReturn = origin.requests.count
+                continuation.resume(returning: (beforeReturn, afterReturn, ok))
+            }
+        }
+        #expect(bytesMatch)
+        #expect(reqAfterReturn == reqBeforeReturn,
+                "Returning to recent small seek span without store must hit recentSeekSpans with 0 extra GETs")
+        #expect(origin.peakInflight == 1)
+        #expect(OriginRequestBudget.shared.snapshot(for: url)?.peakInflight == 1)
+    }
+
+    @Test("293 KB head-excursion MKV coalesces SeekHead Tags+Cues (>1 MiB before EOF) into 1 EOF GET, grows headSpan, and runs AE#958 once",
           .timeLimit(.minutes(2)))
     func mkvHeadExcursionCoalescesTailGrowsHeadSpanAndSkipsRangeRewind() async throws {
-        let cuesOffset = Self.totalSize - 180 * 1024
+        // Place Cues 1.5 MiB before EOF (> 1 MiB serialNearEOFBackAlignBytes) so coalescing with
+        // Tags at EOF - 4 KiB genuinely depends on `SeekHead.firstTrailingObject`.
+        let cuesOffset = Self.totalSize - 1536 * 1024
         let tagsOffset = Self.totalSize - 4 * 1024
         let mkvPrefix = Self.makeMKVSeekHeadPrefix(cuesOffset: cuesOffset, tagsOffset: tagsOffset)
+        // Deterministically cap GET #1 delivery at 293 KiB until the reader seeks to EOF so step 2
+        // MUST reconnect at Cluster 0 rather than accidentally finishing on GET #1.
         let originMaybe = RangeRecordingOrigin(
-            totalSize: Self.totalSize, patternedBody: true, prefixOverride: mkvPrefix) { _, _ in .fast }
+            totalSize: Self.totalSize, patternedBody: true, prefixOverride: mkvPrefix) { _, attempt in
+            attempt == 1 ? .deliverThenWaitForClose(bytes: 293 * 1024) : .fast
+        }
         let origin = try #require(originMaybe)
         defer { origin.stop() }
 
@@ -638,12 +801,12 @@ struct QuarkHardeningTests {
         reader.playIntentProvider = { true }
         try reader.open()
 
-        let (headAfterOpen, reqAfterCluster0, reqAfterCuePrewarm, reqAfterPlaybackReturn) = await withCheckedContinuation {
-            (continuation: CheckedContinuation<(Int, Int, Int, Int), Never>) in
+        let (headAfterOpen, reqAfterCluster0, reqAfterCuePrewarm, reqAfterPlaybackReturn, probesAfterFirst, probesAfterSecond) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(Int, Int, Int, Int, Int, Int), Never>) in
             Thread.detachNewThread {
                 let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 256 * 1024)
                 defer { buf.deallocate() }
-                // 1. avformat_open_input reads ~293 KiB at byte 0, then jumps to Tags near EOF.
+                // 1. avformat_open_input reads 293 KiB at byte 0, then jumps to Tags near EOF.
                 var got = 0
                 while got < 293 * 1024 {
                     let n = reader.read(into: buf, size: Int32(min(64 * 1024, 293 * 1024 - got)))
@@ -653,7 +816,8 @@ struct QuarkHardeningTests {
                 _ = reader.seek(offset: tagsOffset, whence: SEEK_SET)
                 _ = reader.read(into: buf, size: 4 * 1024)
 
-                // 2. find_stream_info returns to ~289 KiB (Cluster 0) and reads 1 MiB.
+                // 2. find_stream_info returns to 289 KiB (Cluster 0) and reads 1 MiB.
+                //    Because GET #1 stopped at 293 KiB, this MUST reconnect (GET #3) and extend `headSpan`.
                 _ = reader.seek(offset: 289 * 1024, whence: SEEK_SET)
                 var probed = 0
                 while probed < 1024 * 1024 {
@@ -663,9 +827,10 @@ struct QuarkHardeningTests {
                 }
                 let headBytes = reader.headSpanBytesForTesting
                 let afterCluster0 = origin.requests.count
+                let firstProbes = reader.rangeProbesStartedForTesting
                 reader.markOpenPhaseFinished()
 
-                // 3. Index pass (cuePrewarm) reads Cues at EOF - 180 KiB: MUST hit tailSpan (0 new GETs!).
+                // 3. Index pass (cuePrewarm) reads Cues at EOF - 1.5 MiB: MUST hit tailSpan (0 new GETs!).
                 reader.beginIndexPass()
                 _ = reader.seek(offset: cuesOffset, whence: SEEK_SET)
                 _ = reader.read(into: buf, size: 32 * 1024)
@@ -676,13 +841,20 @@ struct QuarkHardeningTests {
                 _ = reader.seek(offset: 289 * 1024, whence: SEEK_SET)
                 _ = reader.read(into: buf, size: 256 * 1024)
                 let afterPlay = origin.requests.count
-                continuation.resume(returning: (headBytes, afterCluster0, afterCue, afterPlay))
+
+                // 5. A later seek past headSpan must NOT repeat AE#958 4 KiB rewind once validated.
+                _ = reader.seek(offset: Int64(headBytes), whence: SEEK_SET)
+                _ = reader.read(into: buf, size: 64 * 1024)
+                let secondProbes = reader.rangeProbesStartedForTesting
+                continuation.resume(returning: (headBytes, afterCluster0, afterCue, afterPlay, firstProbes, secondProbes))
             }
         }
         #expect(headAfterOpen >= 1024 * 1024, "headSpan must keep growing past 293 KiB during openPhaseActive, got \(headAfterOpen)")
-        #expect(reader.rangeProbesStartedForTesting == 0, "Held serial origin must skip AE#958 4 KiB rewind")
+        #expect(reqAfterCluster0 == 3, "Expected deterministic 3 GETs (0-, SeekHead EOF, Cluster-0), got \(origin.requests.map { $0.rawHeader ?? "nil" })")
+        #expect(probesAfterFirst == 1, "AE#958 must verify Range honesty once on first reconnect")
+        #expect(probesAfterSecond == 1, "AE#958 must not repeat 4 KiB rewind after rangeHonestyVerified latches")
         #expect(reqAfterCuePrewarm == reqAfterCluster0,
-                "cuePrewarm Cues read must hit cached tail from the Tags EOF GET with 0 extra GETs: \(origin.requests.map { $0.rawHeader ?? "nil" })")
+                "cuePrewarm Cues read at EOF-1.5MiB must hit cached tail from SeekHead-aligned EOF GET with 0 extra GETs: \(origin.requests.map { $0.rawHeader ?? "nil" })")
         #expect(reqAfterPlaybackReturn == reqAfterCluster0,
                 "Playback start at Cluster 0 must reuse headSpan/stream with 0 extra GETs: \(origin.requests.map { $0.rawHeader ?? "nil" })")
         #expect(origin.requests.allSatisfy { $0.end == nil }, "All serial held requests must stay open-ended")
@@ -820,16 +992,61 @@ struct QuarkHardeningTests {
 
         let heldTicket = OriginRequestBudget.shared.acquire(
             for: url, label: "main-pump", timeout: 1, overcommit: .learnedOnly)
-        defer { OriginRequestBudget.shared.release(heldTicket) }
         #expect(heldTicket?.granted == true)
         let auditResult = DolbyVisionRecordAudit.rpuProfileOfSource(url: url, extraHeaders: [:])
         #expect(auditResult == nil)
         #expect(origin.requests.isEmpty,
                 "DV audit must not open a competing HTTP GET while the serial origin's slot is held")
+
+        // 3. AVIOReader-level `.learnedOnly` contention: opening a competing reader while the sole
+        //    serial slot is held must never overcommit onto the origin socket.
+        let blockedReader = AVIOReader(
+            url: url,
+            label: "blocked-reader",
+            connStallTimeout: 0.5,
+            heldConnection: true,
+            sourceOpenPolicy: .init(firstByteTimeout: 0.15, sizeProbeTimeout: 0.15),
+            backoffScale: 0.02)
+        defer { blockedReader.markClosed(); blockedReader.close() }
+        // `pumpSlotWaitSeconds` is 8s; close shortly after open starts so the waiter aborts cleanly
+        // without opening any socket.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { blockedReader.markClosed() }
+        try? blockedReader.open()
+        #expect(origin.requests.isEmpty,
+                "Competing AVIOReader must never overcommit an explicit hostLimit=1 onto the origin")
+        #expect(origin.peakInflight == 0)
         #expect(OriginRequestBudget.shared.snapshot(for: url)?.peakInflight == 1)
+        OriginRequestBudget.shared.release(heldTicket)
+
+        // 4. `DolbyVisionRecordAudit.rpuProfile(peeking:)` + `Demuxer.endInputByteBudget()` on a real
+        //    HEVC MP4 fixture over loopback HTTP: zero extra GETs, peakInflight == 1, and even when
+        //    byteBudget exhausts during peek, `endInputByteBudget()` clears `pb->error`/`eof_reached`
+        //    so `demuxer.readPacket()` still delivers the first packet cleanly.
+        let mp4 = try ProbeTestFixtures.hdr10Plus()
+        let mp4OriginMaybe = RangeRecordingOrigin(totalSize: Int64(mp4.count), rawBody: mp4) { _, _ in .fast }
+        let mp4Origin = try #require(mp4OriginMaybe)
+        defer { mp4Origin.stop() }
+        let mp4URL = URL(string: "http://127.0.0.1:\(mp4Origin.port)/hevc-peek.mp4")!
+        OriginRequestBudget.shared.setHostLimit(1, for: mp4URL)
+        defer { OriginRequestBudget.shared.setHostLimit(nil, for: mp4URL) }
+
+        let demuxer = Demuxer()
+        defer { demuxer.close() }
+        try demuxer.open(url: mp4URL, profile: .playback.withHeldSourceConnection(true))
+        let reqBeforePeek = mp4Origin.requests.count
+        let videoIdx = demuxer.videoStreamIndex
+        #expect(videoIdx >= 0)
+        _ = DolbyVisionRecordAudit.rpuProfile(
+            peeking: demuxer, videoStreamIndex: videoIdx, packetBudget: 8, byteBudget: 1)
+        #expect(mp4Origin.requests.count == reqBeforePeek,
+                "rpuProfile(peeking:) must open zero extra HTTP GETs")
+        #expect(mp4Origin.peakInflight == 1)
+        var firstPkt: UnsafeMutablePointer<AVPacket>? = try demuxer.readPacket()
+        #expect(firstPkt != nil, "Demuxer must remain readable after rpuProfile(peeking:) exhausts byteBudget")
+        if firstPkt != nil { av_packet_free(&firstPkt) }
     }
 
-    @Test("OriginRequestBudget throttle & VOD burst pacer arm without HTTP 429/503 and disarm after quiet window")
+    @Test("OriginRequestBudget throttle & VOD burst pacer arm without HTTP 429/503, never self-rearm, and block refunds across noteThrottle")
     func originBudgetThrottleAndBurstPacingWithout429() async throws {
         let clock = TestClock()
         let budget = OriginRequestBudget(now: clock.now)
@@ -863,6 +1080,182 @@ struct QuarkHardeningTests {
         budget.release(fifth)
         #expect(budget.isPaced(burstURL), "5th rapid VOD open inside 4s must arm pacing automatically")
         #expect(budget.snapshot(for: burstURL)?.refusals == 0)
+
+        // Already-paced grants must NOT self-rearm burst pacing: advance past quiet + refill tokens,
+        // issue 6 paced grants, then advance to 61s from the original arm and verify clean disarm.
+        clock.advance(by: 10)
+        for i in 1...5 {
+            let t = budget.acquire(for: burstURL, label: "paced-\(i)", timeout: 0.1,
+                                   overcommit: .learnedOnly, paceSerialBurst: true)
+            #expect(t?.granted == true)
+            budget.release(t)
+            clock.advance(by: 2.5)
+        }
+        // Total elapsed since original burst arm: 10 + 5*2.5 = 22.5s. Advance 38.5s -> 61s total
+        // (while only 38.5s since last paced grant). If paced grants had self-rearmed, isPaced would stay true.
+        clock.advance(by: 38.5)
+        #expect(!budget.isPaced(burstURL), "Paced grants must not self-rearm burst pacing")
+
+        // Token refund across `noteThrottle()` must be blocked by `pacerArmEpoch`:
+        // arm throttle, advance so a token refills, hold the sole slot so a second caller consumes
+        // the pacer token and parks on the concurrency slot, then call `noteThrottle()` before the
+        // second caller aborts — no token may be refunded into the freshly-armed throttle window.
+        let refundURL = URL(string: "http://127.0.0.1:5244/p/quark/refund-epoch.mkv")!
+        budget.setHostLimit(1, for: refundURL)
+        budget.noteThrottle(for: refundURL, quietSeconds: 2.0)
+        clock.advance(by: 5.0) // quiet passed + 1 token refilled
+        let holder = budget.acquire(for: refundURL, label: "holder", timeout: 0.1, overcommit: .never)
+        #expect(holder?.granted == true)
+        clock.advance(by: 2.5) // refill 1 token for the waiter
+        let abort = OriginRequestBudget.AbortSignal()
+        let waiterTask = Task.detached {
+            let res = budget.acquire(for: refundURL, label: "waiter", timeout: 2.0,
+                                     overcommit: .never, abortSignal: abort)
+            #expect(res == nil)
+        }
+        // Wait briefly for waiter to consume the pacer token and park on the concurrency slot,
+        // then arm `noteThrottle(quietSeconds: 0.5)` (bumping `pacerArmEpoch`) and abort the waiter.
+        // At 0.51s elapsed (just past quiet), natural refill is 0.51 * 0.5 = 0.255 (< 1 token), so
+        // `tryAcquire` can only succeed if the aborted waiter erroneously refunded its pre-throttle token.
+        try await Task.sleep(for: .milliseconds(50))
+        budget.noteThrottle(for: refundURL, quietSeconds: 0.5)
+        abort.abort()
+        await waiterTask.value
+        budget.release(holder)
+        clock.advance(by: 0.51)
+        #expect(budget.tryAcquire(for: refundURL, label: "post-abort") == nil,
+                "Aborted waiter must not refund a pacer token across noteThrottle()")
+    }
+
+    @Test("slow-206 throttle arms on sustained slow active pull and never false-arms on a parked healthy connection",
+          .timeLimit(.minutes(2)))
+    func slow206ThrottleArmsOnActivePullAndIgnoresParkedConnection() async throws {
+        // 1. Control: healthy fast origin fills window, parks for >2.2s, then drains 640 KiB -> NOT paced!
+        do {
+            let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize) { _, _ in .fast }
+            let origin = try #require(originMaybe)
+            defer { origin.stop() }
+            let url = URL(string: "http://127.0.0.1:\(origin.port)/parked-healthy.mkv")!
+            OriginRequestBudget.shared.setHostLimit(1, for: url)
+            defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+
+            let reader = AVIOReader(
+                url: url, label: "parked-healthy", connStallTimeout: 5.0,
+                heldConnection: true, backoffScale: 0.02)
+            defer { reader.markClosed(); reader.close() }
+            reader.playIntentProvider = { true }
+            try reader.open()
+
+            // Let window fill and park for 2.3s (> slowDeliveryMinSeconds = 2.0s), then read 640 KiB.
+            try await Task.sleep(for: .milliseconds(2300))
+            let readOK: Bool = await withCheckedContinuation { continuation in
+                Thread.detachNewThread {
+                    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 128 * 1024)
+                    defer { buf.deallocate() }
+                    var got = 0
+                    while got < 640 * 1024 {
+                        let n = reader.read(into: buf, size: 128 * 1024)
+                        if n <= 0 { break }
+                        got += Int(n)
+                    }
+                    continuation.resume(returning: got == 640 * 1024)
+                }
+            }
+            #expect(readOK)
+            #expect(!OriginRequestBudget.shared.isPaced(url),
+                    "Wall-clock park duration on a healthy fast origin must never false-arm noteThrottle")
+            #expect(origin.peakInflight == 1)
+        }
+
+        // 2. Actively pulling a genuinely throttled ~200 KB/s stream (< 350 KB/s) for >2s / >=512 KiB
+        //    MUST arm `isPaced` without fabricating HTTP 429/503 refusals.
+        do {
+            let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize) { _, _ in
+                .burstThenDrip(burstBytes: 0, dripBytes: 32 * 1024, everyUs: 160_000)
+            }
+            let origin = try #require(originMaybe)
+            defer { origin.stop() }
+            let url = URL(string: "http://127.0.0.1:\(origin.port)/throttled-active.mkv")!
+            OriginRequestBudget.shared.setHostLimit(1, for: url)
+            defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+
+            let reader = AVIOReader(
+                url: url, label: "throttled-active", connStallTimeout: 5.0,
+                heldConnection: true, backoffScale: 0.02)
+            defer { reader.markClosed(); reader.close() }
+            reader.playIntentProvider = { true }
+            try reader.open()
+
+            let readOK: Bool = await withCheckedContinuation { continuation in
+                Thread.detachNewThread {
+                    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
+                    defer { buf.deallocate() }
+                    var got = 0
+                    let target = 640 * 1024
+                    while got < target {
+                        let n = reader.read(into: buf, size: Int32(min(64 * 1024, target - got)))
+                        if n <= 0 { break }
+                        got += Int(n)
+                    }
+                    continuation.resume(returning: got == target)
+                }
+            }
+            #expect(readOK)
+            #expect(OriginRequestBudget.shared.isPaced(url),
+                    "Sustained ~200 KB/s active pull (>2s, >=512 KiB) must arm OriginRequestBudget pacing")
+            #expect(OriginRequestBudget.shared.snapshot(for: url)?.refusals == 0)
+            #expect(origin.peakInflight == 1)
+        }
+    }
+
+    @Test("server-capped 206 chunks refill cleanly with 0 backoff while unplanned mid-stream drops back off exponentially",
+          .timeLimit(.minutes(2)))
+    func serverCapped206RefillsWithoutBackoff() async throws {
+        // Server cleanly caps open-ended 206 responses to 600 KiB via Content-Range on attempts 1-2,
+        // then delivers fast on attempt 3.
+        let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize, patternedBody: true) { _, attempt in
+            attempt <= 2 ? .serverCapped206(maxBytes: 600 * 1024) : .fast
+        }
+        let origin = try #require(originMaybe)
+        defer { origin.stop() }
+
+        let url = URL(string: "http://127.0.0.1:\(origin.port)/capped-206.mkv")!
+        OriginRequestBudget.shared.setHostLimit(1, for: url)
+        defer { OriginRequestBudget.shared.setHostLimit(nil, for: url) }
+
+        let reader = AVIOReader(
+            url: url,
+            label: "capped-206",
+            connStallTimeout: 2.0,
+            heldConnection: true,
+            backoffScale: 0.25)
+        defer { reader.markClosed(); reader.close() }
+        reader.playIntentProvider = { true }
+        try reader.open()
+
+        let started = DispatchTime.now()
+        let totalRead: Int = await withCheckedContinuation { continuation in
+            Thread.detachNewThread {
+                let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 128 * 1024)
+                defer { buf.deallocate() }
+                var got = 0
+                let target = 1536 * 1024
+                while got < target {
+                    let n = reader.read(into: buf, size: Int32(min(128 * 1024, target - got)))
+                    if n <= 0 { break }
+                    got += Int(n)
+                }
+                continuation.resume(returning: got)
+            }
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000_000
+        #expect(totalRead == 1536 * 1024)
+        #expect(origin.requests.count == 3)
+        #expect(elapsed < 0.45,
+                "Clean server-capped 206 chunks must refill without exponential backoff (took \(elapsed)s)")
+        #expect(!OriginRequestBudget.shared.isPaced(url),
+                "Clean server-capped 206 chunks must not arm throttle pacing")
+        #expect(origin.peakInflight == 1)
     }
 
     @Test("VOD unplanned mid-stream drops apply bounded exponential backoff instead of 0ms seekReconnect",
@@ -914,16 +1307,18 @@ struct QuarkHardeningTests {
                 "Two unplanned mid-stream VOD drops must back off exponentially (expected >= 0.55s, took \(elapsed)s)")
         #expect(OriginRequestBudget.shared.isPaced(url),
                 "Consecutive unplanned drops on a serial origin must arm throttle pacing")
+        #expect(origin.peakInflight == 1)
     }
 
-    @Test("held serial origin open fallback never issues HEAD requests",
+    @Test("held serial origin open fallback resolves size via bytes=0-1 and never issues HEAD requests",
           .timeLimit(.minutes(2)))
     func heldSerialOriginNeverIssuesHeadOnSizeFallback() async throws {
-        // Answer 200 without Content-Length on the first open request (forcing resolveInitialFileSize),
-        // then serve 206 with Content-Range on the GET Range fallback.
-        let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize) { _, attempt in
-            attempt == 1 ? .status200NoLength : .fast
-        }
+        // Answer 200 without Content-Length for ALL open-ended `bytes=0-` requests (forcing
+        // `probeFileSize()` past `bytes=0-` into the fallback ladder), and answer 206 ONLY on
+        // bounded probes (`bytes=0-1` / `bytes=1-1`).
+        let originMaybe = RangeRecordingOrigin(totalSize: Self.totalSize, modeForRange: { start, end, _ in
+            (start == 0 && end == nil) ? .status200NoLength : .fast
+        })
         let origin = try #require(originMaybe)
         defer { origin.stop() }
 
@@ -940,10 +1335,14 @@ struct QuarkHardeningTests {
             backoffScale: 0.02)
         defer { reader.markClosed(); reader.close() }
         reader.playIntentProvider = { true }
-        try? reader.open()
+        try reader.open()
 
+        #expect(reader.resolvedByteSize == Self.totalSize,
+                "Fallback probe must resolve exact fileSize via bytes=0-1 without HEAD")
+        #expect(origin.requests.contains { $0.rawHeader == "bytes=0-1" },
+                "Expected bytes=0-1 fallback probe, saw \(origin.requests.map { "\($0.method) \($0.rawHeader ?? "nil")" })")
         #expect(origin.requests.allSatisfy { $0.method != "HEAD" },
                 "Held serial origin must never send HEAD (triggers Quark file/download on AList /p/quark): \(origin.requests.map(\.method))")
-        #expect(origin.peakInflight <= 1)
+        #expect(origin.peakInflight == 1)
     }
 }

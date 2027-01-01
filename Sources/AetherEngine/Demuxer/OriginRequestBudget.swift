@@ -281,6 +281,9 @@ final class OriginRequestBudget: @unchecked Sendable {
         var learnedLimit: Int?
         var refusals = 0
         var lastRefusalAt: DispatchTime?
+        /// Monotonic epoch bumped every time the pacer is armed (by `noteRefusal`, `noteThrottle`,
+        /// or a serial-origin open burst) so token refunds never credit a token across a re-arm.
+        var pacerArmEpoch = 0
         /// Most recent time the pacer was armed (by a 429/503 refusal, a slow-206 throttle signal,
         /// or a serial-origin open burst). Kept separate from `lastRefusalAt` so `refusedRecently`
         /// continues to report only real HTTP refusals.
@@ -398,6 +401,7 @@ final class OriginRequestBudget: @unchecked Sendable {
             if let theirArm = joining.lastPacerArmAt {
                 merged.lastPacerArmAt = merged.lastPacerArmAt.map { max($0, theirArm) } ?? theirArm
             }
+            merged.pacerArmEpoch = max(merged.pacerArmEpoch, joining.pacerArmEpoch)
             if !joining.recentSerialGrants.isEmpty {
                 merged.recentSerialGrants.append(contentsOf: joining.recentSerialGrants)
                 merged.recentSerialGrants.sort()
@@ -482,15 +486,17 @@ final class OriginRequestBudget: @unchecked Sendable {
     /// rapid burst (>= `serialBurstThreshold` grants within `serialBurstWindowSeconds`) is detected,
     /// even when the origin never returned HTTP 429/503. Caller holds `lock`.
     private func noteSerialGrantAndCheckBurstLocked(_ state: inout OriginState, at instant: DispatchTime) {
-        guard state.hostLimit == 1 else { return }
+        guard state.hostLimit == 1, state.quietUntil == nil else { return }
         state.recentSerialGrants.removeAll {
             Self.elapsedSeconds(from: $0, to: instant) > Self.serialBurstWindowSeconds
         }
         state.recentSerialGrants.append(instant)
         guard state.recentSerialGrants.count > Self.serialBurstThreshold,
               quietPeriodCapForTesting != 0 else { return }
+        state.recentSerialGrants.removeAll()
         let quiet = quietPeriodCapForTesting.map { min(Self.serialBurstQuietSeconds, $0) }
             ?? Self.serialBurstQuietSeconds
+        state.pacerArmEpoch += 1
         state.lastPacerArmAt = instant
         state.tokens = 0
         state.lastRefillAt = instant
@@ -510,19 +516,19 @@ final class OriginRequestBudget: @unchecked Sendable {
     }
 
     private enum PacerWait {
-        case passed(milliseconds: Double, consumedRefusalEpoch: Int?)
+        case passed(milliseconds: Double, consumedArmEpoch: Int?)
         /// `timeout` measured from `started` ran out first.
         case spent
         /// The caller's `abortSignal` or `shouldAbort` fired before a token was taken. Nothing was consumed.
         case aborted
     }
 
-    private func refundPacerTokensLocked(_ consumed: [(raw: String, refusalsAtConsume: Int)]) {
+    private func refundPacerTokensLocked(_ consumed: [(raw: String, armEpochAtConsume: Int)]) {
         for entry in consumed {
             let key = headLocked(entry.raw)
             guard var state = origins[key],
                   state.quietUntil != nil,
-                  state.refusals == entry.refusalsAtConsume else { continue }
+                  state.pacerArmEpoch == entry.armEpochAtConsume else { continue }
             state.tokens = min(Self.pacerCapacity, state.tokens + 1)
             origins[key] = state
         }
@@ -753,7 +759,7 @@ final class OriginRequestBudget: @unchecked Sendable {
                 origins[key] = state
                 lock.unlock()
                 return .passed(milliseconds: pacedMilliseconds(since: pacingStarted, label: label, spent: false),
-                               consumedRefusalEpoch: nil)
+                               consumedArmEpoch: nil)
             }
 
             let waitNeeded: TimeInterval
@@ -763,11 +769,11 @@ final class OriginRequestBudget: @unchecked Sendable {
                 refillPacerLocked(&state, at: instant)
                 if state.tokens >= 1 {
                     state.tokens -= 1
-                    let epoch = state.refusals
+                    let epoch = state.pacerArmEpoch
                     origins[key] = state
                     lock.unlock()
                     return .passed(milliseconds: pacedMilliseconds(since: pacingStarted, label: label, spent: false),
-                                   consumedRefusalEpoch: epoch)
+                                   consumedArmEpoch: epoch)
                 }
                 waitNeeded = (1 - state.tokens) / Self.pacerRefillPerSecond
             }
@@ -838,7 +844,7 @@ final class OriginRequestBudget: @unchecked Sendable {
         // Rate before concurrency. The two rules bind different things and only this order lets a
         // caller wait for the rate rule without holding the concurrency one.
         let pacedMs: Double
-        var consumedPacerKeys: [(raw: String, refusalsAtConsume: Int)] = []
+        var consumedPacerKeys: [(raw: String, armEpochAtConsume: Int)] = []
         switch waitForPacerToken(raw: raw, label: label, started: started,
                                  timeout: timeout, abortSignal: abortSignal,
                                  shouldAbort: shouldAbort) {
@@ -846,7 +852,7 @@ final class OriginRequestBudget: @unchecked Sendable {
             return nil
         case .passed(let milliseconds, let consumedEpoch):
             if let consumedEpoch {
-                consumedPacerKeys.append((raw: raw, refusalsAtConsume: consumedEpoch))
+                consumedPacerKeys.append((raw: raw, armEpochAtConsume: consumedEpoch))
             }
             if checkAbort?() == true {
                 if !consumedPacerKeys.isEmpty {
@@ -1082,7 +1088,9 @@ final class OriginRequestBudget: @unchecked Sendable {
         disarmPacerIfQuietLocked(&state, at: instant)
         state.refusals += 1
         state.lastRefusalAt = instant
+        state.pacerArmEpoch += 1
         state.lastPacerArmAt = instant
+        state.recentSerialGrants.removeAll()
         state.refusalStreak += 1
         // A cap of zero means "do not arm at all", not "arm with a zero quiet period": arming empties
         // the bucket, and an empty bucket alone still costs two seconds a request at the refill rate.
@@ -1124,7 +1132,9 @@ final class OriginRequestBudget: @unchecked Sendable {
         let key = headLocked(raw)
         var state = origins[key] ?? OriginState()
         disarmPacerIfQuietLocked(&state, at: instant)
+        state.pacerArmEpoch += 1
         state.lastPacerArmAt = instant
+        state.recentSerialGrants.removeAll()
         if quietPeriodCapForTesting != 0 {
             state.tokens = 0
             state.lastRefillAt = instant
@@ -1327,7 +1337,7 @@ final class OriginRequestBudget: @unchecked Sendable {
             : nil
         let started = DispatchTime.now()
         var totalPacedMs = 0.0
-        var consumedPacerKeys: [(raw: String, refusalsAtConsume: Int)] = []
+        var consumedPacerKeys: [(raw: String, armEpochAtConsume: Int)] = []
         var pacerSpent = false
 
         for raw in rawKeys {
@@ -1341,7 +1351,7 @@ final class OriginRequestBudget: @unchecked Sendable {
                 return nil
             case .passed(let ms, let consumedEpoch):
                 if let consumedEpoch {
-                    consumedPacerKeys.append((raw: raw, refusalsAtConsume: consumedEpoch))
+                    consumedPacerKeys.append((raw: raw, armEpochAtConsume: consumedEpoch))
                 }
                 totalPacedMs += ms
                 if checkAbort?() == true {

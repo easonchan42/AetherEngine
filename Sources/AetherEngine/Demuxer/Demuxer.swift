@@ -1057,6 +1057,7 @@ public final class Demuxer: @unchecked Sendable {
             try probeStreams(openedCtx)
             try refuseEncryptedSamplesWithoutKey(openedCtx)
             try refuseKeysThatDoNotDecrypt(openedCtx)
+            auditRecordlessDolbyVision(openedCtx)
         } catch {
             var closingCtx: UnsafeMutablePointer<AVFormatContext>? = openedCtx
             avformat_close_input(&closingCtx)
@@ -1494,6 +1495,7 @@ public final class Demuxer: @unchecked Sendable {
             try probeStreams(ctxPtr!)
             try refuseEncryptedSamplesWithoutKey(ctxPtr!)
             try refuseKeysThatDoNotDecrypt(ctxPtr!)
+            auditRecordlessDolbyVision(ctxPtr!)
         } catch {
             var closingCtx = formatContext
             if closingCtx != nil {
@@ -1714,15 +1716,19 @@ public final class Demuxer: @unchecked Sendable {
             clipBase0Sec = Double(ctx.pointee.start_time) / Double(AV_TIME_BASE)
         }
         armGeneratedPTSSuppression(ctx)
-        if openProfile.auditsRecordlessDolbyVision, let source = auditSource {
-            let idx = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
-            if idx >= 0, let codecpar = ctx.pointee.streams[Int(idx)]?.pointee.codecpar {
-                DolbyVisionRecordAudit.addRecordIfProfile5(
-                    codecpar: codecpar, url: source.url, extraHeaders: source.headers,
-                    decryption: openProfile.decryption,
-                    demuxer: self, videoStreamIndex: idx,
-                    sourceByteStore: openProfile.sourceByteStore)
-            }
+    }
+
+    /// Runs the recordless Dolby Vision Profile 5 audit AFTER encryption checks so encrypted
+    /// sources without keys (or with bad keys) are refused before any RPU packet peek runs.
+    private func auditRecordlessDolbyVision(_ ctx: UnsafeMutablePointer<AVFormatContext>) {
+        guard openProfile.auditsRecordlessDolbyVision, let source = auditSource else { return }
+        let idx = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        if idx >= 0, let codecpar = ctx.pointee.streams[Int(idx)]?.pointee.codecpar {
+            DolbyVisionRecordAudit.addRecordIfProfile5(
+                codecpar: codecpar, url: source.url, extraHeaders: source.headers,
+                decryption: openProfile.decryption,
+                demuxer: self, videoStreamIndex: idx,
+                sourceByteStore: openProfile.sourceByteStore)
         }
     }
 
@@ -5177,8 +5183,13 @@ public final class Demuxer: @unchecked Sendable {
     func endInputByteBudget() {
         accessLock.lock()
         defer { accessLock.unlock() }
+        let hitBudget = (avioProvider?.readByteBudgetExhausted ?? false) || interrupt.inputCeilingHit
         avioProvider?.endReadByteBudget()
         interrupt.disarmInputCeiling()
+        if hitBudget, !interrupt.isCloseRequested, probeControl?.isStopped != true,
+           let ctx = formatContext {
+            clearLatchedReadStateLocked(ctx)
+        }
     }
 
     /// True when a read was refused because the budget armed by `beginInputByteBudget` was spent.

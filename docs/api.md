@@ -3446,7 +3446,7 @@ With this option such a load asks for the first 4 MB only. If they have arrived 
 
 - It pays on a fast link with a costly handshake. On a link that has not delivered 4 MB by then, the request is cancelled as before and nothing is gained.
 - It costs one more request when the open itself reads past 4 MB (a large `moov`, large attachments read at open).
-- It is ignored without a start position, on live, and with `heldSourceConnection`.
+- It is ignored without a start position and on live. With `heldSourceConnection`, the open uses a bounded 4 MB Range request (avoiding proactive continuation during open) and switches to open-ended streaming at the resume position.
 
 #### `heldSourceConnection`
 

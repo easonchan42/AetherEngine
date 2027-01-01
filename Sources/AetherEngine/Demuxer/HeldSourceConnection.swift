@@ -169,12 +169,14 @@ final class HeldSourceConnection: @unchecked Sendable {
         }
         _cancelled = true
         let task = self.task
+        let lease = self.sessionLease
         self.task = nil
         self.sessionLease = nil
         stateLock.unlock()
         task?.closeRead()
         task?.closeWrite()
         task?.cancel()
+        withExtendedLifetime(lease) {}
     }
 
     // MARK: - The loop
@@ -395,6 +397,7 @@ final class HeldSourceConnection: @unchecked Sendable {
     private func closeSocket() {
         stateLock.lock()
         let task = self.task
+        let lease = self.sessionLease
         self.task = nil
         self.sessionLease = nil
         pending = Data()
@@ -402,6 +405,7 @@ final class HeldSourceConnection: @unchecked Sendable {
         task?.closeRead()
         task?.closeWrite()
         task?.cancel()
+        withExtendedLifetime(lease) {}
     }
 }
 

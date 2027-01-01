@@ -6376,9 +6376,10 @@ public final class AetherEngine: ObservableObject {
                     colorMatrix: stream.pointee.codecpar.pointee.color_space)
                 // AE#532: a Profile 5 record over a VUI that contradicts it is the one claim in a
                 // container worth checking against the bitstream, because a Profile 5 RPU cannot carry a
-                // residual or an NLQ and the RPU is therefore proof rather than a guess. Gated on that
-                // pairing, so no other source reads a packet here. `.url` only: a custom reader has no
-                // second open to give, and live is not a class this was reported on.
+                // residual or an NLQ and the RPU is therefore proof rather than a guess. Peeks the
+                // already-open `probe` demuxer (zero extra HTTP opens; packets remain queued). Gated on
+                // that pairing, so no other source reads a packet here. `.url` only: live is not a class
+                // this was reported on.
                 if case .url = source, !options.isLive,
                    DolbyVisionRecordAudit.recordIsContradicted(
                        codecID: detectedCodecID, dvProfile: detectedDVProfileNum,
